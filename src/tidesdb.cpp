@@ -151,13 +151,15 @@ int commitHookTrampoline(const tidesdb_commit_op_t* ops, int numOps, uint64_t co
         {
             CommitOp op;
             op.key = std::string_view(reinterpret_cast<const char*>(ops[i].key), ops[i].key_size);
+            op.isDelete = ops[i].is_delete != 0;
             if (ops[i].value != nullptr)
             {
-                op.value = std::string_view(reinterpret_cast<const char*>(ops[i].value),
-                                            ops[i].value_size);
+                const std::string_view bytes(reinterpret_cast<const char*>(ops[i].value),
+                                             ops[i].value_size);
+                // a range delete carries its exclusive upper bound where a put carries its value
+                (op.isDelete ? op.rangeEnd : op.value) = bytes;
             }
             op.ttl = ops[i].ttl;
-            op.isDelete = ops[i].is_delete != 0;
             batch.push_back(op);
         }
         return (*hook)(batch, commitSeq);

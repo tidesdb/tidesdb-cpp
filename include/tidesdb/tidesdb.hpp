@@ -522,10 +522,11 @@ struct RangeStats
  */
 struct CommitOp
 {
-    std::string_view key;
-    std::string_view value;  // Empty for a delete
-    std::time_t ttl = -1;    // Absolute expiry as a Unix timestamp, -1 when it never expires
-    bool isDelete = false;
+    std::string_view key;       // The key, or the inclusive lower bound of a range delete
+    std::string_view value;     // Empty for a delete
+    std::string_view rangeEnd;  // Exclusive upper bound of a range or prefix delete, else empty
+    std::time_t ttl = -1;       // Absolute expiry as a Unix timestamp, -1 when it never expires
+    bool isDelete = false;      // A point, range or prefix delete
 };
 
 /**

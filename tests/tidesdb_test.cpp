@@ -2254,6 +2254,74 @@ TEST_F(TidesDBTest, CommitHookDeleteOps)
     EXPECT_EQ(state.keys[0], "k0000");
 }
 
+TEST_F(TidesDBTest, CommitHookRangeDeletes)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    struct Seen
+    {
+        std::string key;
+        std::string value;
+        std::string rangeEnd;
+        bool isDelete;
+    };
+    std::vector<Seen> seen;
+    cf.setCommitHook(
+        [&](const std::vector<tidesdb::CommitOp>& ops, std::uint64_t)
+        {
+            for (const auto& op : ops)
+            {
+                seen.push_back({std::string(op.key), std::string(op.value),
+                                std::string(op.rangeEnd), op.isDelete});
+            }
+            return 0;
+        });
+
+    {
+        auto txn = db.beginTransaction();
+        txn.deleteRange(cf, "b", std::string_view("d"));
+        txn.commit();
+    }
+    {
+        auto txn = db.beginTransaction();
+        txn.deletePrefix(cf, "user:");
+        txn.commit();
+    }
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "k", "v");
+        txn.del(cf, "gone");
+        txn.commit();
+    }
+
+    ASSERT_EQ(seen.size(), 4u);
+    EXPECT_EQ(seen[0].key, "b");
+    EXPECT_EQ(seen[0].rangeEnd, "d");
+    EXPECT_TRUE(seen[0].value.empty());
+    EXPECT_TRUE(seen[0].isDelete);
+
+    EXPECT_EQ(seen[1].key, "user:");
+    EXPECT_EQ(seen[1].rangeEnd, "user;");
+    EXPECT_TRUE(seen[1].isDelete);
+
+    for (std::size_t i = 2; i < seen.size(); ++i)
+    {
+        EXPECT_TRUE(seen[i].rangeEnd.empty());
+        if (seen[i].key == "k")
+        {
+            EXPECT_EQ(seen[i].value, "v");
+            EXPECT_FALSE(seen[i].isDelete);
+        }
+        else
+        {
+            EXPECT_EQ(seen[i].key, "gone");
+            EXPECT_TRUE(seen[i].isDelete);
+        }
+    }
+}
+
 TEST_F(TidesDBTest, CommitHookMonotonicSeq)
 {
     tidesdb::TidesDB db(getConfig());
