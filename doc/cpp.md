@@ -318,6 +318,8 @@ A missing savepoint throws `ErrorCode::NotFound`.
 
 `reset(isolation)` discards a finished or open transaction's buffered state and reuses the handle at a new isolation level, which avoids an allocation per transaction. Iterators still open under it are detached.
 
+An isolation value outside `ReadUncommitted` to `Serializable`, such as one cast from an integer, throws `ErrorCode::InvalidArgs` before anything is discarded, so the transaction is left as it was. `beginTransaction(isolation)` refuses such a value the same way.
+
 ```cpp
 auto txn = db.beginTransaction();
 txn.put(cf, "a", "1");

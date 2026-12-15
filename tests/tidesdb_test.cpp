@@ -1813,6 +1813,43 @@ TEST_F(TidesDBTest, TransactionResetAfterRollback)
     EXPECT_EQ(str(readTxn.get(cf, "after_reset")), "value");
 }
 
+TEST_F(TidesDBTest, IsolationOutsideEnumIsInvalid)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    for (int level : {99, -1})
+    {
+        try
+        {
+            (void)db.beginTransaction(static_cast<tidesdb::IsolationLevel>(level));
+            FAIL() << "isolation " << level << " was accepted";
+        }
+        catch (const tidesdb::Exception& e)
+        {
+            EXPECT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
+        }
+    }
+
+    auto txn = db.beginTransaction();
+    txn.put(cf, "key", "value");
+    try
+    {
+        txn.reset(static_cast<tidesdb::IsolationLevel>(99));
+        FAIL() << "reset to isolation 99 was accepted";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
+    }
+    EXPECT_EQ(txn.state(), tidesdb::TxnState::Active);
+    txn.commit();
+
+    auto check = db.beginTransaction();
+    EXPECT_EQ(str(check.get(cf, "key")), "value");
+}
+
 TEST_F(TidesDBTest, BeginTransactionUsesColumnFamilyIsolation)
 {
     tidesdb::TidesDB db(getConfig());

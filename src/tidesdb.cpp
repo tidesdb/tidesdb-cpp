@@ -50,6 +50,18 @@ void checkResult(int result, const std::string& context)
     }
 }
 
+// The library reports an isolation value outside its enum as a memory error, and an enum class
+// still lets any integer through a cast, so the range is checked here first.
+void checkIsolation(IsolationLevel isolation, const std::string& context)
+{
+    const int level = static_cast<int>(isolation);
+    if (level < static_cast<int>(IsolationLevel::ReadUncommitted) ||
+        level > static_cast<int>(IsolationLevel::Serializable))
+    {
+        checkResult(TDB_ERR_INVALID_ARGS, context);
+    }
+}
+
 const uint8_t* bytes(std::string_view data)
 {
     return reinterpret_cast<const uint8_t*>(data.data());
@@ -819,6 +831,7 @@ Iterator Transaction::newRangeIterator(ColumnFamily& cf, const std::vector<std::
 
 void Transaction::reset(IsolationLevel isolation)
 {
+    checkIsolation(isolation, "failed to reset transaction");
     int result = tidesdb_txn_reset(txn_, static_cast<tidesdb_isolation_level_t>(isolation));
     checkResult(result, "failed to reset transaction");
 }
@@ -980,6 +993,7 @@ Transaction TidesDB::beginTransaction()
 
 Transaction TidesDB::beginTransaction(IsolationLevel isolation)
 {
+    checkIsolation(isolation, "failed to begin transaction with isolation");
     tidesdb_txn_t* txn = nullptr;
     int result = tidesdb_txn_begin_with_isolation(
         db_, static_cast<tidesdb_isolation_level_t>(isolation), &txn);
