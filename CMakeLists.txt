@@ -59,10 +59,6 @@ if(APPLE)
     endif()
     target_link_libraries(tidesdb_cpp PUBLIC ${TIDESDB_LIBRARY})
 elseif(WIN32)
-    if(MINGW)
-        target_include_directories(tidesdb_cpp PUBLIC /mingw64/include)
-        target_link_directories(tidesdb_cpp PUBLIC /mingw64/lib)
-    endif()
     # TidesDB builds as a static library on Windows, so its compression libraries are linked
     # here too; any that TidesDB was built without are simply not found or not used.
     set(TIDESDB_DEPENDENCIES)

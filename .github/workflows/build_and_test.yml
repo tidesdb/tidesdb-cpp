@@ -44,21 +44,22 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install zstd lz4 snappy
 
-      # TidesDB 10 finds zstd and lz4 through pkg-config under MinGW. Its CI builds snappy from
-      # source there, so this job builds TidesDB without snappy and the snappy tests skip.
+      # TidesDB 10 finds zstd and lz4 through pkg-config under MinGW. MSYS2 no longer ships every
+      # mingw64 package, so the job uses the ucrt64 environment, and TidesDB is built without
+      # snappy there so the snappy tests skip.
       - name: Setup MSYS2 (Windows)
         if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-make
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-zstd
-            mingw-w64-x86_64-lz4
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-lz4
 
       - name: Configure and build TidesDB (Linux)
         if: runner.os == 'Linux'
@@ -88,13 +89,13 @@ jobs:
           cmake -G "MinGW Makefiles" \
             -DCMAKE_MAKE_PROGRAM=mingw32-make \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH=/mingw64 \
+            -DCMAKE_PREFIX_PATH=/ucrt64 \
             -DTIDESDB_WITH_SNAPPY=OFF \
             -DTIDESDB_WITH_SANITIZER=OFF \
             -DTIDESDB_BUILD_TESTS=OFF \
             -S . -B build
           cmake --build build --config Release
-          cmake --install build --prefix /mingw64
+          cmake --install build --prefix /ucrt64
 
       - name: Build and test tidesdb-cpp (Linux)
         if: runner.os == 'Linux'
@@ -128,7 +129,7 @@ jobs:
           cmake -G "MinGW Makefiles" \
             -DCMAKE_MAKE_PROGRAM=mingw32-make \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH=/mingw64 \
+            -DCMAKE_PREFIX_PATH=/ucrt64 \
             -DTIDESDB_CPP_BUILD_TESTS=ON \
             -S . -B build
           cmake --build build --config Release
