@@ -319,6 +319,138 @@ void ColumnFamily::updateRuntimeConfig(const ColumnFamilyConfig& config, bool pe
     checkResult(result, "failed to update runtime config");
 }
 
+Iterator::Iterator(Iterator&& other) noexcept : iter_(other.iter_)
+{
+    other.iter_ = nullptr;
+}
+
+Iterator& Iterator::operator=(Iterator&& other) noexcept
+{
+    if (this != &other)
+    {
+        if (iter_ != nullptr)
+        {
+            tidesdb_iter_free(iter_);
+        }
+        iter_ = other.iter_;
+        other.iter_ = nullptr;
+    }
+    return *this;
+}
+
+Iterator::~Iterator()
+{
+    if (iter_ != nullptr)
+    {
+        tidesdb_iter_free(iter_);
+        iter_ = nullptr;
+    }
+}
+
+namespace
+{
+
+// A positioning call that finds no entry leaves the iterator invalid rather than failing.
+void checkPosition(int result, const std::string& context)
+{
+    if (result != TDB_ERR_NOT_FOUND)
+    {
+        checkResult(result, context);
+    }
+}
+
+}  // anonymous namespace
+
+void Iterator::seekToFirst()
+{
+    checkPosition(tidesdb_iter_seek_to_first(iter_), "failed to seek to first");
+}
+
+void Iterator::seekToLast()
+{
+    checkPosition(tidesdb_iter_seek_to_last(iter_), "failed to seek to last");
+}
+
+void Iterator::seek(std::string_view key)
+{
+    checkPosition(tidesdb_iter_seek(iter_, bytes(key), key.size()), "failed to seek");
+}
+
+void Iterator::seek(const std::vector<std::uint8_t>& key)
+{
+    checkPosition(tidesdb_iter_seek(iter_, key.data(), key.size()), "failed to seek");
+}
+
+void Iterator::seekForPrev(std::string_view key)
+{
+    checkPosition(tidesdb_iter_seek_for_prev(iter_, bytes(key), key.size()),
+                  "failed to seek for prev");
+}
+
+void Iterator::seekForPrev(const std::vector<std::uint8_t>& key)
+{
+    checkPosition(tidesdb_iter_seek_for_prev(iter_, key.data(), key.size()),
+                  "failed to seek for prev");
+}
+
+bool Iterator::valid() const
+{
+    return tidesdb_iter_valid(iter_) != 0;
+}
+
+void Iterator::next()
+{
+    checkPosition(tidesdb_iter_next(iter_), "failed to move to next");
+}
+
+void Iterator::prev()
+{
+    checkPosition(tidesdb_iter_prev(iter_), "failed to move to prev");
+}
+
+std::vector<std::uint8_t> Iterator::key() const
+{
+    uint8_t* keyData = nullptr;
+    size_t keySize = 0;
+
+    int result = tidesdb_iter_key(iter_, &keyData, &keySize);
+    checkResult(result, "failed to get key");
+    return takeBuffer(keyData, keySize);
+}
+
+std::vector<std::uint8_t> Iterator::value() const
+{
+    uint8_t* valueData = nullptr;
+    size_t valueSize = 0;
+
+    int result = tidesdb_iter_value(iter_, &valueData, &valueSize);
+    checkResult(result, "failed to get value");
+    return takeBuffer(valueData, valueSize);
+}
+
+std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> Iterator::keyValue() const
+{
+    uint8_t* keyData = nullptr;
+    size_t keySize = 0;
+    uint8_t* valueData = nullptr;
+    size_t valueSize = 0;
+
+    int result = tidesdb_iter_key_value(iter_, &keyData, &keySize, &valueData, &valueSize);
+    checkResult(result, "failed to get key-value");
+
+    auto key = takeBuffer(keyData, keySize);
+    auto value = takeBuffer(valueData, valueSize);
+    return {std::move(key), std::move(value)};
+}
+
+std::optional<std::time_t> Iterator::ttl() const
+{
+    std::time_t ttl = -1;
+    int result = tidesdb_iter_ttl(iter_, &ttl);
+    checkResult(result, "failed to get ttl");
+    return ttlFromC(ttl);
+}
+
 Snapshot::Snapshot(Snapshot&& other) noexcept : snapshot_(other.snapshot_)
 {
     other.snapshot_ = nullptr;
@@ -577,6 +709,30 @@ void Transaction::releaseSavepoint(const std::string& name)
 {
     int result = tidesdb_txn_release_savepoint(txn_, name.c_str());
     checkResult(result, "failed to release savepoint");
+}
+
+Iterator Transaction::newIterator(ColumnFamily& cf)
+{
+    tidesdb_iter_t* iter = nullptr;
+    int result = tidesdb_iter_new(txn_, cf.handle(), &iter);
+    checkResult(result, "failed to create iterator");
+    return Iterator(iter);
+}
+
+Iterator Transaction::newRangeIterator(ColumnFamily& cf, std::string_view lower,
+                                       std::string_view upper)
+{
+    tidesdb_iter_t* iter = nullptr;
+    int result = tidesdb_iter_new_range(txn_, cf.handle(), bytes(lower), lower.size(), bytes(upper),
+                                        upper.size(), &iter);
+    checkResult(result, "failed to create range iterator");
+    return Iterator(iter);
+}
+
+Iterator Transaction::newRangeIterator(ColumnFamily& cf, const std::vector<std::uint8_t>& lower,
+                                       const std::vector<std::uint8_t>& upper)
+{
+    return newRangeIterator(cf, view(lower), view(upper));
 }
 
 void Transaction::reset(IsolationLevel isolation)

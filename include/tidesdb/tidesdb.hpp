@@ -223,6 +223,7 @@ long raiseOpenFileLimit(long desired);
 // Forward declarations
 class TidesDB;
 class Transaction;
+class Iterator;
 
 namespace detail
 {
@@ -445,6 +446,101 @@ class ColumnFamily
     tidesdb_column_family_t* cf_ = nullptr;
     detail::HookRegistry* hooks_ = nullptr;
     std::string name_;
+};
+
+/**
+ * @brief RAII wrapper for an iterator
+ *
+ * Positioning calls leave the iterator invalid, rather than throwing, when there is no
+ * entry there; check valid(). Any call can throw ErrorCode::Locked, which means the
+ * position did not move and the step is retried. At RepeatableRead and Serializable an
+ * iterator records the interval it covered into its transaction's read set when it is
+ * destroyed, so destroy it before committing. An iterator may outlive its transaction,
+ * after which it reports invalid.
+ */
+class Iterator
+{
+   public:
+    Iterator(const Iterator&) = delete;
+    Iterator& operator=(const Iterator&) = delete;
+    Iterator(Iterator&& other) noexcept;
+    Iterator& operator=(Iterator&& other) noexcept;
+    ~Iterator();
+
+    /**
+     * @brief Seek to the first key
+     */
+    void seekToFirst();
+
+    /**
+     * @brief Seek to the last key
+     */
+    void seekToLast();
+
+    /**
+     * @brief Seek to the first key >= target
+     */
+    void seek(std::string_view key);
+
+    /**
+     * @brief Seek to the first key >= target (byte vector overload)
+     */
+    void seek(const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Seek to the last key <= target
+     */
+    void seekForPrev(std::string_view key);
+
+    /**
+     * @brief Seek to the last key <= target (byte vector overload)
+     */
+    void seekForPrev(const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Check if iterator is positioned at a valid entry
+     */
+    [[nodiscard]] bool valid() const;
+
+    /**
+     * @brief Move to the next entry
+     */
+    void next();
+
+    /**
+     * @brief Move to the previous entry
+     */
+    void prev();
+
+    /**
+     * @brief Get the current key
+     */
+    [[nodiscard]] std::vector<std::uint8_t> key() const;
+
+    /**
+     * @brief Get the current value
+     */
+    [[nodiscard]] std::vector<std::uint8_t> value() const;
+
+    /**
+     * @brief Get the current key and value in a single call
+     * @return Pair of key and value byte vectors
+     */
+    [[nodiscard]] std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> keyValue() const;
+
+    /**
+     * @brief Get the current entry's expiry without another lookup
+     * @return Absolute expiry as a Unix timestamp, or std::nullopt if it never expires
+     */
+    [[nodiscard]] std::optional<std::time_t> ttl() const;
+
+   private:
+    friend class Transaction;
+    explicit Iterator(tidesdb_iter_t* iter) : iter_(iter)
+    {
+    }
+
+    tidesdb_iter_t* iter_ = nullptr;
 };
 
 /**
@@ -703,6 +799,32 @@ class Transaction
      * @brief Release a savepoint without rolling back
      */
     void releaseSavepoint(const std::string& name);
+
+    /**
+     * @brief Create a new iterator for a column family
+     */
+    [[nodiscard]] Iterator newIterator(ColumnFamily& cf);
+
+    /**
+     * @brief Create an iterator over the part of a column family a scan will read
+     *
+     * Leaves out the SSTables whose key range cannot meet [lower, upper], so a narrow
+     * scan costs what the band costs. The range is a promise, not a fence: results are
+     * defined only inside it, and seeking or stepping past either end may report a key
+     * that exists as absent.
+     *
+     * @param lower Range start, inclusive
+     * @param upper Range end; an exclusive end may be passed unchanged
+     */
+    [[nodiscard]] Iterator newRangeIterator(ColumnFamily& cf, std::string_view lower,
+                                            std::string_view upper);
+
+    /**
+     * @brief newRangeIterator overload taking byte vector bounds
+     */
+    [[nodiscard]] Iterator newRangeIterator(ColumnFamily& cf,
+                                            const std::vector<std::uint8_t>& lower,
+                                            const std::vector<std::uint8_t>& upper);
 
     /**
      * @brief Reset a transaction for reuse, discarding its buffered state
