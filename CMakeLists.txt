@@ -30,13 +30,6 @@ if(NOT TIDESDB_INCLUDE_DIR)
 endif()
 find_library(TIDESDB_LIBRARY NAMES tidesdb REQUIRED)
 
-if(WIN32)
-    find_package(zstd CONFIG REQUIRED)
-    find_package(Snappy CONFIG REQUIRED)
-    find_package(lz4 CONFIG REQUIRED)
-    find_package(PThreads4W REQUIRED)
-endif()
-
 # Create the library
 add_library(tidesdb_cpp STATIC src/tidesdb.cpp)
 add_library(tidesdb::cpp ALIAS tidesdb_cpp)
