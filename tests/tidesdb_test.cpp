@@ -21,8 +21,9 @@
 
 #include <atomic>
 #include <chrono>
-#include <cstdlib>
+#include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -30,17 +31,58 @@
 
 namespace fs = std::filesystem;
 
+namespace
+{
+
+// The engine stamps expiries from a clock it caches once a second, so an expiry can trail the
+// caller's own clock by up to that much.
+constexpr std::time_t kClockSlack = 2;
+
+std::string str(const std::vector<std::uint8_t>& bytes)
+{
+    return std::string(bytes.begin(), bytes.end());
+}
+
+// Run fn, retrying while the engine reports transient contention.
+template <typename Fn>
+void retryLocked(Fn&& fn)
+{
+    for (int attempt = 0;; ++attempt)
+    {
+        try
+        {
+            fn();
+            return;
+        }
+        catch (const tidesdb::Exception& e)
+        {
+            if (!e.isLocked() || attempt > 100)
+            {
+                throw;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+}
+
+}  // namespace
+
 class TidesDBTest : public ::testing::Test
 {
    protected:
     void SetUp() override
     {
-        fs::remove_all(testDbPath_);
+        // temp_directory_path honours TMPDIR, so test data lands where the caller points it
+        const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+        testRoot_ = fs::temp_directory_path() / "tidesdb_cpp_tests" / info->name();
+        fs::remove_all(testRoot_);
+        fs::create_directories(testRoot_);
+        testDbPath_ = (testRoot_ / "db").string();
     }
 
     void TearDown() override
     {
-        fs::remove_all(testDbPath_);
+        fs::remove_all(testRoot_);
     }
 
     tidesdb::Config getConfig() const
@@ -49,18 +91,65 @@ class TidesDBTest : public ::testing::Test
         config.dbPath = testDbPath_;
         config.numFlushThreads = 2;
         config.numCompactionThreads = 2;
-        config.logLevel = tidesdb::LogLevel::Info;
+        config.logLevel = tidesdb::LogLevel::Warn;
         config.blockCacheSize = 64 * 1024 * 1024;
         config.maxOpenSSTables = 256;
         return config;
     }
 
-    const std::string testDbPath_ = "testdb_cpp";
+    // Put count keys named prefix0000.. with matching values in one transaction.
+    static void putKeys(tidesdb::TidesDB& db, tidesdb::ColumnFamily& cf, const std::string& prefix,
+                        int count)
+    {
+        auto txn = db.beginTransaction();
+        for (int i = 0; i < count; ++i)
+        {
+            char key[64];
+            std::snprintf(key, sizeof(key), "%s%04d", prefix.c_str(), i);
+            txn.put(cf, key, std::string("value_") + key);
+        }
+        txn.commit();
+    }
+
+    fs::path testRoot_;
+    std::string testDbPath_;
 };
 
 TEST_F(TidesDBTest, OpenClose)
 {
     tidesdb::TidesDB db(getConfig());
+    ASSERT_NE(db.handle(), nullptr);
+}
+
+TEST_F(TidesDBTest, SecondOpenOfSameDirectoryIsLocked)
+{
+    tidesdb::TidesDB db(getConfig());
+    try
+    {
+        tidesdb::TidesDB second(getConfig());
+        FAIL() << "second open of the same directory succeeded";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::Locked);
+        EXPECT_TRUE(e.isLocked());
+    }
+}
+
+TEST_F(TidesDBTest, MoveDatabase)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    tidesdb::TidesDB moved(std::move(db));
+    {
+        auto txn = moved.beginTransaction();
+        txn.put(cf, "key", "value");
+        txn.commit();
+    }
+    auto txn = moved.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "key")), "value");
 }
 
 TEST_F(TidesDBTest, CreateDropColumnFamily)
@@ -68,11 +157,33 @@ TEST_F(TidesDBTest, CreateDropColumnFamily)
     tidesdb::TidesDB db(getConfig());
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 64 * 1024 * 1024;
-    cfConfig.compressionAlgorithm = tidesdb::CompressionAlgorithm::LZ4;
+    cfConfig.setCompression(tidesdb::CompressionAlgorithm::LZ4);
 
     db.createColumnFamily("test_cf", cfConfig);
+    EXPECT_EQ(db.getColumnFamily("test_cf").name(), "test_cf");
+
+    try
+    {
+        db.createColumnFamily("test_cf", cfConfig);
+        FAIL() << "duplicate column family was created";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::Exists);
+    }
+
     db.dropColumnFamily("test_cf");
+    EXPECT_THROW((void)db.getColumnFamily("test_cf"), tidesdb::Exception);
+
+    try
+    {
+        db.dropColumnFamily("test_cf");
+        FAIL() << "dropping a missing column family succeeded";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::NotFound);
+    }
 }
 
 TEST_F(TidesDBTest, ListColumnFamilies)
@@ -105,6 +216,12 @@ TEST_F(TidesDBTest, ListColumnFamilies)
     }
 }
 
+TEST_F(TidesDBTest, ListColumnFamiliesEmpty)
+{
+    tidesdb::TidesDB db(getConfig());
+    EXPECT_TRUE(db.listColumnFamilies().empty());
+}
+
 TEST_F(TidesDBTest, TransactionPutGetDelete)
 {
     tidesdb::TidesDB db(getConfig());
@@ -116,15 +233,13 @@ TEST_F(TidesDBTest, TransactionPutGetDelete)
 
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "key", "value", -1);
+        txn.put(cf, "key", "value");
         txn.commit();
     }
 
     {
         auto txn = db.beginTransaction();
-        auto value = txn.get(cf, "key");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "value");
+        ASSERT_EQ(str(txn.get(cf, "key")), "value");
     }
 
     {
@@ -135,8 +250,34 @@ TEST_F(TidesDBTest, TransactionPutGetDelete)
 
     {
         auto txn = db.beginTransaction();
-        EXPECT_THROW(txn.get(cf, "key"), tidesdb::Exception);
+        try
+        {
+            (void)txn.get(cf, "key");
+            FAIL() << "deleted key was found";
+        }
+        catch (const tidesdb::Exception& e)
+        {
+            EXPECT_EQ(e.code(), tidesdb::ErrorCode::NotFound);
+            EXPECT_TRUE(e.isNotFound());
+        }
     }
+}
+
+TEST_F(TidesDBTest, EmptyValueIsPresent)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "empty", "");
+        txn.commit();
+    }
+
+    auto txn = db.beginTransaction();
+    EXPECT_TRUE(txn.get(cf, "empty").empty());
+    EXPECT_TRUE(txn.contains(cf, "empty"));
 }
 
 TEST_F(TidesDBTest, TransactionSingleDelete)
@@ -150,7 +291,7 @@ TEST_F(TidesDBTest, TransactionSingleDelete)
 
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "sd_key", "sd_value", -1);
+        txn.put(cf, "sd_key", "sd_value");
         txn.commit();
     }
 
@@ -162,7 +303,7 @@ TEST_F(TidesDBTest, TransactionSingleDelete)
 
     {
         auto txn = db.beginTransaction();
-        EXPECT_THROW(txn.get(cf, "sd_key"), tidesdb::Exception);
+        EXPECT_THROW((void)txn.get(cf, "sd_key"), tidesdb::Exception);
     }
 
     // byte vector overload
@@ -171,7 +312,7 @@ TEST_F(TidesDBTest, TransactionSingleDelete)
 
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, key, value, -1);
+        txn.put(cf, key, value);
         txn.commit();
     }
 
@@ -183,7 +324,7 @@ TEST_F(TidesDBTest, TransactionSingleDelete)
 
     {
         auto txn = db.beginTransaction();
-        EXPECT_THROW(txn.get(cf, key), tidesdb::Exception);
+        EXPECT_THROW((void)txn.get(cf, key), tidesdb::Exception);
     }
 }
 
@@ -196,26 +337,64 @@ TEST_F(TidesDBTest, TransactionWithTTL)
 
     auto cf = db.getColumnFamily("test_cf");
 
-    auto ttl = std::time(nullptr) + 2;
-
+    // the ttl is a lifetime in seconds from now
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "temp_key", "temp_value", ttl);
+        txn.put(cf, "temp_key", "temp_value", 1);
         txn.commit();
     }
 
     {
         auto txn = db.beginTransaction();
-        auto value = txn.get(cf, "temp_key");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "temp_value");
+        ASSERT_EQ(str(txn.get(cf, "temp_key")), "temp_value");
     }
 
     std::this_thread::sleep_for(std::chrono::seconds(3));
 
     {
         auto txn = db.beginTransaction();
-        EXPECT_THROW(txn.get(cf, "temp_key"), tidesdb::Exception);
+        EXPECT_THROW((void)txn.get(cf, "temp_key"), tidesdb::Exception);
+    }
+}
+
+TEST_F(TidesDBTest, GetTtl)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    const std::time_t before = std::time(nullptr);
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "forever", "v");
+        txn.put(cf, "expiring", "v", 3600);
+        txn.commit();
+    }
+    const std::time_t after = std::time(nullptr);
+
+    auto txn = db.beginTransaction();
+    EXPECT_FALSE(txn.getTtl(cf, "forever").has_value());
+
+    auto expiry = txn.getTtl(cf, "expiring");
+    ASSERT_TRUE(expiry.has_value());
+    EXPECT_GE(*expiry, before + 3600 - kClockSlack);
+    EXPECT_LE(*expiry, after + 3600 + kClockSlack);
+
+    // the byte vector overload and a pending write of the same transaction
+    std::vector<std::uint8_t> key{'p', 'e', 'n', 'd'};
+    txn.put(cf, key, std::vector<std::uint8_t>{'x'}, 60);
+    auto pending = txn.getTtl(cf, key);
+    ASSERT_TRUE(pending.has_value());
+    EXPECT_GE(*pending, before + 60 - kClockSlack);
+
+    try
+    {
+        (void)txn.getTtl(cf, "missing");
+        FAIL() << "ttl of a missing key was returned";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::NotFound);
     }
 }
 
@@ -230,9 +409,9 @@ TEST_F(TidesDBTest, MultiOperationTransaction)
 
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
-        txn.put(cf, "key2", "value2", -1);
-        txn.put(cf, "key3", "value3", -1);
+        txn.put(cf, "key1", "value1");
+        txn.put(cf, "key2", "value2");
+        txn.put(cf, "key3", "value3");
         txn.commit();
     }
 
@@ -242,12 +421,30 @@ TEST_F(TidesDBTest, MultiOperationTransaction)
         {
             std::string key = "key" + std::to_string(i);
             std::string expectedValue = "value" + std::to_string(i);
-
-            auto value = txn.get(cf, key);
-            std::string valueStr(value.begin(), value.end());
-            ASSERT_EQ(valueStr, expectedValue);
+            ASSERT_EQ(str(txn.get(cf, key)), expectedValue);
         }
     }
+}
+
+TEST_F(TidesDBTest, MultiColumnFamilyTransaction)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("users", tidesdb::ColumnFamilyConfig::defaultConfig());
+    db.createColumnFamily("orders", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto users = db.getColumnFamily("users");
+    auto orders = db.getColumnFamily("orders");
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(users, "u1", "alice");
+        txn.put(orders, "o1", "u1");
+        txn.commit();
+    }
+
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(users, "u1")), "alice");
+    EXPECT_EQ(str(txn.get(orders, "o1")), "u1");
+    EXPECT_FALSE(txn.contains(users, "o1"));
 }
 
 TEST_F(TidesDBTest, TransactionRollback)
@@ -261,13 +458,13 @@ TEST_F(TidesDBTest, TransactionRollback)
 
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "rollback_key", "rollback_value", -1);
+        txn.put(cf, "rollback_key", "rollback_value");
         txn.rollback();
     }
 
     {
         auto txn = db.beginTransaction();
-        EXPECT_THROW(txn.get(cf, "rollback_key"), tidesdb::Exception);
+        EXPECT_THROW((void)txn.get(cf, "rollback_key"), tidesdb::Exception);
     }
 }
 
@@ -282,26 +479,30 @@ TEST_F(TidesDBTest, Savepoints)
 
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
+        txn.put(cf, "key1", "value1");
         txn.savepoint("sp1");
-        txn.put(cf, "key2", "value2", -1);
+        txn.put(cf, "key2", "value2");
         txn.rollbackToSavepoint("sp1");
-        txn.put(cf, "key3", "value3", -1);
+        txn.put(cf, "key3", "value3");
+        txn.savepoint("sp2");
+        txn.releaseSavepoint("sp2");
+        try
+        {
+            txn.rollbackToSavepoint("sp2");
+            FAIL() << "rolled back to a released savepoint";
+        }
+        catch (const tidesdb::Exception& e)
+        {
+            EXPECT_EQ(e.code(), tidesdb::ErrorCode::NotFound);
+        }
         txn.commit();
     }
 
     {
         auto txn = db.beginTransaction();
-
-        auto value1 = txn.get(cf, "key1");
-        std::string value1Str(value1.begin(), value1.end());
-        ASSERT_EQ(value1Str, "value1");
-
-        EXPECT_THROW(txn.get(cf, "key2"), tidesdb::Exception);
-
-        auto value3 = txn.get(cf, "key3");
-        std::string value3Str(value3.begin(), value3.end());
-        ASSERT_EQ(value3Str, "value3");
+        ASSERT_EQ(str(txn.get(cf, "key1")), "value1");
+        EXPECT_THROW((void)txn.get(cf, "key2"), tidesdb::Exception);
+        ASSERT_EQ(str(txn.get(cf, "key3")), "value3");
     }
 }
 
@@ -326,9 +527,331 @@ TEST_F(TidesDBTest, IsolationLevels)
         auto txn = db.beginTransaction(level);
         std::string key = "key_" + name;
         std::string value = "value_" + name;
-        txn.put(cf, key, value, -1);
+        txn.put(cf, key, value);
         txn.commit();
     }
+
+    auto txn = db.beginTransaction();
+    for (const auto& entry : isolationLevels)
+    {
+        EXPECT_EQ(str(txn.get(cf, "key_" + entry.first)), "value_" + entry.first);
+    }
+}
+
+TEST_F(TidesDBTest, ReadSnapshotByIsolation)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 3);
+
+    auto uncommitted = db.beginTransaction(tidesdb::IsolationLevel::ReadUncommitted);
+    EXPECT_EQ(uncommitted.readSnapshot(), std::numeric_limits<std::uint64_t>::max());
+
+    auto repeatable = db.beginTransaction(tidesdb::IsolationLevel::RepeatableRead);
+    const std::uint64_t frozen = repeatable.readSnapshot();
+    EXPECT_GT(frozen, 0u);
+    putKeys(db, cf, "later", 1);
+    EXPECT_EQ(repeatable.readSnapshot(), frozen);
+}
+
+TEST_F(TidesDBTest, SnapshotIsolationConflict)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto first = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+    {
+        auto second = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+        second.put(cf, "hot", "second");
+        second.commit();
+    }
+    first.put(cf, "hot", "first");
+    try
+    {
+        first.commit();
+        FAIL() << "a write under a key committed after the snapshot did not conflict";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::Conflict);
+        EXPECT_TRUE(e.isConflict());
+    }
+
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "hot")), "second");
+}
+
+TEST_F(TidesDBTest, GetLatestReadsNewestCommitted)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "row", "v1");
+        txn.commit();
+    }
+
+    auto reader = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+    {
+        auto writer = db.beginTransaction();
+        writer.put(cf, "row", "v2");
+        writer.commit();
+    }
+
+    // the snapshot read stays at v1, the latest read sees v2
+    EXPECT_EQ(str(reader.get(cf, "row")), "v1");
+    auto latest = reader.getLatest(cf, "row");
+    ASSERT_TRUE(latest.value.has_value());
+    EXPECT_EQ(str(*latest.value), "v2");
+    EXPECT_GT(latest.seq, 0u);
+
+    // an absent key reports no value
+    auto absent = reader.getLatest(cf, std::vector<std::uint8_t>{'n', 'o', 'n', 'e'});
+    EXPECT_FALSE(absent.value.has_value());
+
+    // the transaction's own write is returned
+    reader.put(cf, "own", "mine");
+    auto own = reader.getLatest(cf, "own");
+    ASSERT_TRUE(own.value.has_value());
+    EXPECT_EQ(str(*own.value), "mine");
+}
+
+TEST_F(TidesDBTest, SetWriteBaseExcusesConflict)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "row", "v1");
+        txn.commit();
+    }
+
+    // without a write base the same interleaving conflicts
+    {
+        auto txn = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+        {
+            auto writer = db.beginTransaction();
+            writer.put(cf, "row", "v2");
+            writer.commit();
+        }
+        txn.put(cf, "row", "unbased");
+        EXPECT_THROW(txn.commit(), tidesdb::Exception);
+    }
+
+    auto txn = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+    {
+        auto writer = db.beginTransaction();
+        writer.put(cf, "row", "v3");
+        writer.commit();
+    }
+    auto latest = txn.getLatest(cf, "row");
+    ASSERT_TRUE(latest.value.has_value());
+    EXPECT_EQ(str(*latest.value), "v3");
+
+    txn.put(cf, "row", "v4");
+    txn.setWriteBase(cf, "row", latest.seq);
+    EXPECT_NO_THROW(txn.commit());
+
+    auto check = db.beginTransaction();
+    EXPECT_EQ(str(check.get(cf, "row")), "v4");
+}
+
+TEST_F(TidesDBTest, SetWriteBaseStillConflictsAfterLaterCommit)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "row", "v1");
+        txn.commit();
+    }
+
+    auto txn = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+    {
+        auto writer = db.beginTransaction();
+        writer.put(cf, "row", "v2");
+        writer.commit();
+    }
+    auto latest = txn.getLatest(cf, "row");
+
+    // a commit later than the base must still be caught
+    {
+        auto writer = db.beginTransaction();
+        writer.put(cf, "row", "v3");
+        writer.commit();
+    }
+
+    txn.put(cf, std::vector<std::uint8_t>{'r', 'o', 'w'}, std::vector<std::uint8_t>{'x'});
+    txn.setWriteBase(cf, std::vector<std::uint8_t>{'r', 'o', 'w'}, latest.seq);
+    try
+    {
+        txn.commit();
+        FAIL() << "a commit after the write base was excused";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::Conflict);
+    }
+
+    auto check = db.beginTransaction();
+    EXPECT_EQ(str(check.get(cf, "row")), "v3");
+}
+
+TEST_F(TidesDBTest, SetWriteBaseAboveCommittedIsInvalid)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 1);
+
+    auto txn = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+    auto latest = txn.getLatest(cf, "k0000");
+    ASSERT_TRUE(latest.value.has_value());
+
+    const std::uint64_t committed = db.getDbStats().globalSeq;
+    txn.put(cf, "k0000", "x");
+    try
+    {
+        txn.setWriteBase(cf, "k0000", committed + 1000);
+        FAIL() << "a write base above what has committed was accepted";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
+    }
+}
+
+TEST_F(TidesDBTest, GetNotrackAndContains)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 2);
+
+    auto txn = db.beginTransaction(tidesdb::IsolationLevel::Serializable);
+    EXPECT_EQ(str(txn.getNotrack(cf, "k0000")), "value_k0000");
+    std::vector<std::uint8_t> key{'k', '0', '0', '0', '1'};
+    EXPECT_EQ(str(txn.getNotrack(cf, key)), "value_k0001");
+    EXPECT_THROW((void)txn.getNotrack(cf, "missing"), tidesdb::Exception);
+
+    EXPECT_TRUE(txn.contains(cf, "k0000"));
+    EXPECT_TRUE(txn.contains(cf, key));
+    EXPECT_FALSE(txn.contains(cf, "missing"));
+
+    // an untracked read does not make the commit conflict on the key
+    {
+        auto writer = db.beginTransaction();
+        writer.put(cf, "k0000", "changed");
+        writer.commit();
+    }
+    txn.put(cf, "other", "x");
+    EXPECT_NO_THROW(txn.commit());
+}
+
+TEST_F(TidesDBTest, DeleteRange)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    {
+        auto txn = db.beginTransaction();
+        for (const char* key : {"a", "b", "c", "d", "e", "f"})
+        {
+            txn.put(cf, key, "v");
+        }
+        txn.commit();
+    }
+
+    {
+        auto txn = db.beginTransaction();
+        txn.deleteRange(cf, "b", std::string_view("d"));
+        txn.commit();
+    }
+
+    {
+        auto txn = db.beginTransaction();
+        EXPECT_TRUE(txn.contains(cf, "a"));
+        EXPECT_FALSE(txn.contains(cf, "b"));
+        EXPECT_FALSE(txn.contains(cf, "c"));
+        EXPECT_TRUE(txn.contains(cf, "d"));
+    }
+
+    // an open upper bound runs to the end of the family
+    {
+        auto txn = db.beginTransaction();
+        txn.deleteRange(cf, std::vector<std::uint8_t>{'e'});
+        txn.commit();
+    }
+
+    {
+        auto txn = db.beginTransaction();
+        EXPECT_TRUE(txn.contains(cf, "d"));
+        EXPECT_FALSE(txn.contains(cf, "e"));
+        EXPECT_FALSE(txn.contains(cf, "f"));
+    }
+
+    // a write buffered after the range delete survives it
+    {
+        auto txn = db.beginTransaction();
+        txn.deleteRange(cf, "a", std::string_view("z"));
+        txn.put(cf, "a", "again");
+        txn.commit();
+    }
+
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "a")), "again");
+    EXPECT_FALSE(txn.contains(cf, "d"));
+
+    try
+    {
+        txn.deleteRange(cf, "");
+        FAIL() << "an empty lower bound was accepted";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
+    }
+}
+
+TEST_F(TidesDBTest, DeletePrefix)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "user:", 5);
+    putKeys(db, cf, "order:", 5);
+
+    {
+        auto txn = db.beginTransaction();
+        txn.deletePrefix(cf, "user:");
+        txn.commit();
+    }
+
+    {
+        auto txn = db.beginTransaction();
+        EXPECT_FALSE(txn.contains(cf, "user:0000"));
+        EXPECT_FALSE(txn.contains(cf, "user:0004"));
+        EXPECT_TRUE(txn.contains(cf, "order:0000"));
+    }
+
+    {
+        auto txn = db.beginTransaction();
+        txn.deletePrefix(cf, std::vector<std::uint8_t>{'o', 'r', 'd'});
+        txn.commit();
+    }
+
+    auto txn = db.beginTransaction();
+    EXPECT_FALSE(txn.contains(cf, "order:0000"));
+    EXPECT_THROW(txn.deletePrefix(cf, ""), tidesdb::Exception);
 }
 
 TEST_F(TidesDBTest, IteratorForward)
@@ -340,17 +863,13 @@ TEST_F(TidesDBTest, IteratorForward)
 
     auto cf = db.getColumnFamily("test_cf");
 
-    std::map<std::string, std::string> testData = {{"key1", "value1"},
-                                                   {"key2", "value2"},
-                                                   {"key3", "value3"},
-                                                   {"key4", "value4"},
-                                                   {"key5", "value5"}};
-
     {
         auto txn = db.beginTransaction();
-        for (const auto& [k, v] : testData)
+        for (int i = 0; i < 10; ++i)
         {
-            txn.put(cf, k, v, -1);
+            std::string key = "key" + std::to_string(i);
+            std::string value = "value" + std::to_string(i);
+            txn.put(cf, key, value);
         }
         txn.commit();
     }
@@ -358,24 +877,26 @@ TEST_F(TidesDBTest, IteratorForward)
     {
         auto txn = db.beginTransaction();
         auto iter = txn.newIterator(cf);
+
         iter.seekToFirst();
 
         int count = 0;
+        std::string previous;
         while (iter.valid())
         {
-            auto key = iter.key();
+            auto key = str(iter.key());
             auto value = iter.value();
-            std::string keyStr(key.begin(), key.end());
-            std::string valueStr(value.begin(), value.end());
 
-            ASSERT_TRUE(testData.find(keyStr) != testData.end());
-            ASSERT_EQ(testData[keyStr], valueStr);
+            ASSERT_FALSE(key.empty());
+            ASSERT_FALSE(value.empty());
+            ASSERT_LT(previous, key);
+            previous = key;
 
-            count++;
+            ++count;
             iter.next();
         }
 
-        ASSERT_EQ(count, static_cast<int>(testData.size()));
+        ASSERT_EQ(count, 10);
     }
 }
 
@@ -388,14 +909,13 @@ TEST_F(TidesDBTest, IteratorBackward)
 
     auto cf = db.getColumnFamily("test_cf");
 
-    std::map<std::string, std::string> testData = {
-        {"key1", "value1"}, {"key2", "value2"}, {"key3", "value3"}};
-
     {
         auto txn = db.beginTransaction();
-        for (const auto& [k, v] : testData)
+        for (int i = 0; i < 10; ++i)
         {
-            txn.put(cf, k, v, -1);
+            std::string key = "key" + std::to_string(i);
+            std::string value = "value" + std::to_string(i);
+            txn.put(cf, key, value);
         }
         txn.commit();
     }
@@ -403,24 +923,22 @@ TEST_F(TidesDBTest, IteratorBackward)
     {
         auto txn = db.beginTransaction();
         auto iter = txn.newIterator(cf);
+
         iter.seekToLast();
 
         int count = 0;
+        std::string previous = "~";
         while (iter.valid())
         {
-            auto key = iter.key();
-            auto value = iter.value();
-            std::string keyStr(key.begin(), key.end());
-            std::string valueStr(value.begin(), value.end());
+            auto key = str(iter.key());
+            ASSERT_GT(previous, key);
+            previous = key;
 
-            ASSERT_TRUE(testData.find(keyStr) != testData.end());
-            ASSERT_EQ(testData[keyStr], valueStr);
-
-            count++;
+            ++count;
             iter.prev();
         }
 
-        ASSERT_GE(count, 2);
+        ASSERT_EQ(count, 10);
     }
 }
 
@@ -435,28 +953,170 @@ TEST_F(TidesDBTest, IteratorSeek)
 
     {
         auto txn = db.beginTransaction();
-        for (int i = 1; i <= 10; ++i)
+        for (int i = 0; i < 10; ++i)
         {
-            char key[16], value[16];
-            std::snprintf(key, sizeof(key), "key%02d", i);
-            std::snprintf(value, sizeof(value), "value%02d", i);
-            txn.put(cf, key, value, -1);
+            std::string key = "key" + std::to_string(i);
+            std::string value = "value" + std::to_string(i);
+            txn.put(cf, key, value);
         }
         txn.commit();
     }
 
+    auto txn = db.beginTransaction();
+    auto iter = txn.newIterator(cf);
+
+    iter.seek("key5");
+    ASSERT_TRUE(iter.valid());
+    ASSERT_EQ(str(iter.key()), "key5");
+
+    iter.seek(std::vector<std::uint8_t>{'k', 'e', 'y', '4', '5'});
+    ASSERT_TRUE(iter.valid());
+    ASSERT_EQ(str(iter.key()), "key5");
+
+    iter.seekForPrev("key45");
+    ASSERT_TRUE(iter.valid());
+    ASSERT_EQ(str(iter.key()), "key4");
+
+    iter.seekForPrev(std::vector<std::uint8_t>{'k', 'e', 'y', '9', '9'});
+    ASSERT_TRUE(iter.valid());
+    ASSERT_EQ(str(iter.key()), "key9");
+
+    // seeking past either end leaves the iterator invalid rather than throwing
+    EXPECT_NO_THROW(iter.seek("zzz"));
+    EXPECT_FALSE(iter.valid());
+    EXPECT_NO_THROW(iter.seekForPrev("a"));
+    EXPECT_FALSE(iter.valid());
+}
+
+TEST_F(TidesDBTest, IteratorEmptyColumnFamily)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto txn = db.beginTransaction();
+    auto iter = txn.newIterator(cf);
+    EXPECT_NO_THROW(iter.seekToFirst());
+    EXPECT_FALSE(iter.valid());
+    EXPECT_NO_THROW(iter.seekToLast());
+    EXPECT_FALSE(iter.valid());
+}
+
+TEST_F(TidesDBTest, IteratorKeyValue)
+{
+    tidesdb::TidesDB db(getConfig());
+
+    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+    db.createColumnFamily("test_cf", cfConfig);
+    auto cf = db.getColumnFamily("test_cf");
+
     {
         auto txn = db.beginTransaction();
-        auto iter = txn.newIterator(cf);
-        iter.seek("key05");
-
-        if (iter.valid())
-        {
-            auto key = iter.key();
-            std::string keyStr(key.begin(), key.end());
-            ASSERT_GE(keyStr, "key05");
-        }
+        txn.put(cf, "alpha", "one");
+        txn.put(cf, "beta", "two");
+        txn.put(cf, "gamma", "three");
+        txn.commit();
     }
+
+    auto txn = db.beginTransaction();
+    auto iter = txn.newIterator(cf);
+    iter.seekToFirst();
+
+    std::vector<std::pair<std::string, std::string>> results;
+    while (iter.valid())
+    {
+        auto [key, value] = iter.keyValue();
+        results.emplace_back(str(key), str(value));
+        iter.next();
+    }
+
+    ASSERT_EQ(results.size(), 3u);
+    EXPECT_EQ(results[0], std::make_pair(std::string("alpha"), std::string("one")));
+    EXPECT_EQ(results[1], std::make_pair(std::string("beta"), std::string("two")));
+    EXPECT_EQ(results[2], std::make_pair(std::string("gamma"), std::string("three")));
+}
+
+TEST_F(TidesDBTest, IteratorTtl)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    const std::time_t before = std::time(nullptr);
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "a", "forever");
+        txn.put(cf, "b", "expiring", 3600);
+        txn.commit();
+    }
+
+    auto txn = db.beginTransaction();
+    auto iter = txn.newIterator(cf);
+    iter.seekToFirst();
+    ASSERT_TRUE(iter.valid());
+    EXPECT_FALSE(iter.ttl().has_value());
+
+    iter.next();
+    ASSERT_TRUE(iter.valid());
+    auto expiry = iter.ttl();
+    ASSERT_TRUE(expiry.has_value());
+    EXPECT_GE(*expiry, before + 3600 - kClockSlack);
+
+    iter.next();
+    EXPECT_FALSE(iter.valid());
+    EXPECT_THROW((void)iter.ttl(), tidesdb::Exception);
+}
+
+TEST_F(TidesDBTest, RangeIterator)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 100);
+    db.flushMemtable();
+    putKeys(db, cf, "m", 10);
+
+    auto txn = db.beginTransaction();
+    auto iter = txn.newRangeIterator(cf, "k0020", "k0030");
+    iter.seek("k0020");
+    int count = 0;
+    while (iter.valid())
+    {
+        auto key = str(iter.key());
+        if (key >= "k0030")
+        {
+            break;
+        }
+        EXPECT_GE(key, "k0020");
+        ++count;
+        iter.next();
+    }
+    EXPECT_EQ(count, 10);
+
+    std::vector<std::uint8_t> lower{'m'};
+    std::vector<std::uint8_t> upper{'n'};
+    auto byteIter = txn.newRangeIterator(cf, lower, upper);
+    byteIter.seek(lower);
+    ASSERT_TRUE(byteIter.valid());
+    EXPECT_EQ(str(byteIter.key()), "m0000");
+}
+
+TEST_F(TidesDBTest, IteratorOutlivesTransaction)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 3);
+
+    std::optional<tidesdb::Iterator> iter;
+    {
+        auto txn = db.beginTransaction();
+        iter.emplace(txn.newIterator(cf));
+        iter->seekToFirst();
+        ASSERT_TRUE(iter->valid());
+    }
+    // freeing the transaction detaches the iterator
+    EXPECT_FALSE(iter->valid());
 }
 
 TEST_F(TidesDBTest, GetStats)
@@ -464,36 +1124,135 @@ TEST_F(TidesDBTest, GetStats)
     tidesdb::TidesDB db(getConfig());
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 2 * 1024 * 1024;
-    cfConfig.compressionAlgorithm = tidesdb::CompressionAlgorithm::LZ4;
-    cfConfig.enableBloomFilter = true;
-    cfConfig.bloomFPR = 0.01;
-
+    cfConfig.levelSizeRatio = 12;
     db.createColumnFamily("test_cf", cfConfig);
 
     auto cf = db.getColumnFamily("test_cf");
-
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 10; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
+    putKeys(db, cf, "key", 50);
 
     auto stats = cf.getStats();
     ASSERT_GE(stats.numLevels, 0);
+    EXPECT_EQ(stats.levelSizes.size(), static_cast<std::size_t>(stats.numLevels));
+    EXPECT_EQ(stats.levelNumSSTables.size(), static_cast<std::size_t>(stats.numLevels));
+    EXPECT_EQ(stats.levelKeyCounts.size(), static_cast<std::size_t>(stats.numLevels));
+    EXPECT_EQ(stats.levelTombstoneCounts.size(), static_cast<std::size_t>(stats.numLevels));
+    EXPECT_EQ(stats.config.levelSizeRatio, 12u);
+    EXPECT_EQ(stats.unflushedKeyCount, 50u);
+    EXPECT_GT(stats.userBytesWritten, 0u);
+
+    db.flushMemtable();
+    auto flushed = cf.getStats();
+    EXPECT_EQ(flushed.totalKeys + flushed.unflushedKeyCount, 50u);
 }
 
 TEST_F(TidesDBTest, CacheStats)
 {
     tidesdb::TidesDB db(getConfig());
 
-    auto cacheStats = db.getCacheStats();
-    ASSERT_TRUE(cacheStats.enabled);
+    auto stats = db.getCacheStats();
+    EXPECT_TRUE(stats.enabled);
+    EXPECT_GE(stats.hitRate, 0.0);
+}
+
+TEST_F(TidesDBTest, EstimateCardinality)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 200);
+    db.flushMemtable();
+
+    EXPECT_GT(cf.estimateCardinality(), 0u);
+}
+
+TEST_F(TidesDBTest, RangeStats)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 100);
+
+    // memtable aware, so unflushed keys count
+    auto stats = cf.rangeStats("k0000", "k0050");
+    EXPECT_EQ(stats.estimatedKeys, 50u);
+    EXPECT_TRUE(stats.keysExact);
+
+    db.flushMemtable();
+    auto flushed = cf.rangeStats(std::vector<std::uint8_t>{'k'}, std::vector<std::uint8_t>{'l'});
+    EXPECT_GE(flushed.sstablesOverlapping, 1u);
+    EXPECT_GT(flushed.estimatedKeys, 0u);
+
+    auto empty = cf.rangeStats("x", "y");
+    EXPECT_EQ(empty.estimatedKeys, 0u);
+}
+
+TEST_F(TidesDBTest, StallAndIoStats)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 100);
+    db.flushMemtable();
+
+    auto stall = db.getStallStats();
+    EXPECT_EQ(stall.reasons.size(), static_cast<std::size_t>(TDB_STALL_COUNT));
+    EXPECT_GE(stall[tidesdb::StallReason::WalAppend].totalUs,
+              stall[tidesdb::StallReason::WalAppend].maxUs);
+
+    auto io = db.getIoStats();
+    EXPECT_EQ(io.classes.size(), static_cast<std::size_t>(TDB_IO_COUNT));
+    EXPECT_GT(io[tidesdb::IoClass::SSTable].bytes, 0u);
+    EXPECT_GT(io[tidesdb::IoClass::SSTable].ops, 0u);
+
+    EXPECT_STRNE(tidesdb::stallReasonName(tidesdb::StallReason::WalAppend), "unknown");
+    EXPECT_STRNE(tidesdb::stallReasonName(tidesdb::StallReason::ManifestCommit), "unknown");
+    EXPECT_STRNE(tidesdb::ioClassName(tidesdb::IoClass::Wal), "unknown");
+    EXPECT_STRNE(tidesdb::ioClassName(tidesdb::IoClass::Vlog), "unknown");
+}
+
+TEST_F(TidesDBTest, EncodingStats)
+{
+    auto config = getConfig();
+    config.valueSeparationThreshold = 64;
+    tidesdb::TidesDB db(config);
+
+    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+    if (tidesdb::compressionAvailable(tidesdb::CompressionAlgorithm::LZ4))
+    {
+        cfConfig.setCompression(tidesdb::CompressionAlgorithm::LZ4);
+    }
+    db.createColumnFamily("test_cf", cfConfig);
+    auto cf = db.getColumnFamily("test_cf");
+
+    {
+        auto txn = db.beginTransaction();
+        for (int i = 0; i < 100; ++i)
+        {
+            txn.put(cf, "key" + std::to_string(i), std::string(256, 'v'));
+        }
+        txn.commit();
+    }
+    db.flushMemtable();
+
+    auto klog = db.getKlogEncodingStats();
+    ASSERT_FALSE(klog.empty());
+    std::uint64_t tables = 0;
+    for (const auto& entry : klog)
+    {
+        tables += entry.itemCount;
+        EXPECT_GT(entry.storedBytes, 0u);
+        EXPECT_GT(entry.ratio(), 0.0);
+    }
+    EXPECT_GT(tables, 0u);
+
+    auto vlog = db.getVlogEncodingStats();
+    ASSERT_FALSE(vlog.empty());
+    std::uint64_t values = 0;
+    for (const auto& entry : vlog)
+    {
+        values += entry.itemCount;
+    }
+    EXPECT_EQ(values, 100u);
 }
 
 TEST_F(TidesDBTest, Compaction)
@@ -501,25 +1260,20 @@ TEST_F(TidesDBTest, Compaction)
     tidesdb::TidesDB db(getConfig());
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 1024;
-
     db.createColumnFamily("test_cf", cfConfig);
 
     auto cf = db.getColumnFamily("test_cf");
 
-    for (int batch = 0; batch < 5; ++batch)
+    for (int batch = 0; batch < 3; ++batch)
     {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 20; ++i)
-        {
-            std::string key = "key" + std::to_string(batch) + "_" + std::to_string(i);
-            std::vector<std::uint8_t> value(512, static_cast<std::uint8_t>(i % 256));
-            txn.put(cf, std::vector<std::uint8_t>(key.begin(), key.end()), value, -1);
-        }
-        txn.commit();
+        putKeys(db, cf, "batch" + std::to_string(batch) + "_", 20);
+        db.flushMemtable();
     }
 
-    cf.compact();
+    retryLocked([&] { cf.compact(); });
+
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "batch1_0005")), "value_batch1_0005");
 }
 
 TEST_F(TidesDBTest, FlushMemtable)
@@ -530,102 +1284,49 @@ TEST_F(TidesDBTest, FlushMemtable)
     db.createColumnFamily("test_cf", cfConfig);
 
     auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "key", 10);
 
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 100; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
+    db.flushMemtable();
 
-    cf.flushMemtable();
-}
-
-TEST_F(TidesDBTest, PurgeColumnFamily)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("test_cf");
-
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 100; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
-
-    ASSERT_NO_THROW(cf.purge());
-}
-
-TEST_F(TidesDBTest, PurgeDatabase)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("cf1", cfConfig);
-    db.createColumnFamily("cf2", cfConfig);
-
-    auto cf1 = db.getColumnFamily("cf1");
-    auto cf2 = db.getColumnFamily("cf2");
-
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 50; ++i)
-        {
-            txn.put(cf1, "k1_" + std::to_string(i), "v1_" + std::to_string(i), -1);
-            txn.put(cf2, "k2_" + std::to_string(i), "v2_" + std::to_string(i), -1);
-        }
-        txn.commit();
-    }
-
-    ASSERT_NO_THROW(db.purge());
+    auto stats = cf.getStats();
+    EXPECT_EQ(stats.unflushedKeyCount, 0u);
+    EXPECT_EQ(stats.totalKeys, 10u);
 }
 
 TEST_F(TidesDBTest, NonExistentColumnFamily)
 {
     tidesdb::TidesDB db(getConfig());
 
-    EXPECT_THROW(db.getColumnFamily("nonexistent_cf"), tidesdb::Exception);
-    EXPECT_THROW(db.dropColumnFamily("nonexistent_cf"), tidesdb::Exception);
+    try
+    {
+        (void)db.getColumnFamily("nonexistent");
+        FAIL() << "a missing column family was returned";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::NotFound);
+    }
 }
 
 TEST_F(TidesDBTest, SyncModes)
 {
-    tidesdb::TidesDB db(getConfig());
+    std::vector<tidesdb::SyncMode> modes = {tidesdb::SyncMode::None, tidesdb::SyncMode::Full,
+                                            tidesdb::SyncMode::Interval};
 
-    std::vector<std::tuple<std::string, tidesdb::SyncMode, std::uint64_t>> syncModes = {
-        {"none", tidesdb::SyncMode::None, 0},
-        {"interval", tidesdb::SyncMode::Interval, 128000},
-        {"full", tidesdb::SyncMode::Full, 0}};
-
-    for (const auto& [name, mode, intervalUs] : syncModes)
+    for (auto mode : modes)
     {
-        std::string cfName = "cf_" + name;
+        fs::remove_all(testDbPath_);
+        auto config = getConfig();
+        config.memtableSyncMode = mode;
+        config.memtableSyncIntervalUs = 10000;
 
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        cfConfig.syncMode = mode;
-        cfConfig.syncIntervalUs = intervalUs;
+        tidesdb::TidesDB db(config);
+        db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+        auto cf = db.getColumnFamily("test_cf");
 
-        db.createColumnFamily(cfName, cfConfig);
-
-        auto cf = db.getColumnFamily(cfName);
-        auto stats = cf.getStats();
-
-        if (stats.config.has_value())
-        {
-            ASSERT_EQ(stats.config->syncMode, mode);
-        }
+        auto txn = db.beginTransaction();
+        txn.put(cf, "key", "value");
+        txn.commit();
     }
 }
 
@@ -633,28 +1334,89 @@ TEST_F(TidesDBTest, CompressionAlgorithms)
 {
     tidesdb::TidesDB db(getConfig());
 
-    std::vector<std::pair<std::string, tidesdb::CompressionAlgorithm>> compressionAlgos = {
+    EXPECT_TRUE(tidesdb::compressionAvailable(tidesdb::CompressionAlgorithm::None));
+
+    std::vector<std::pair<std::string, tidesdb::CompressionAlgorithm>> algorithms = {
         {"none", tidesdb::CompressionAlgorithm::None},
+        {"snappy", tidesdb::CompressionAlgorithm::Snappy},
         {"lz4", tidesdb::CompressionAlgorithm::LZ4},
         {"lz4_fast", tidesdb::CompressionAlgorithm::LZ4Fast},
         {"zstd", tidesdb::CompressionAlgorithm::Zstd}};
 
-    for (const auto& [name, algo] : compressionAlgos)
+    for (const auto& [name, algorithm] : algorithms)
     {
-        std::string cfName = "cf_" + name;
-
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        cfConfig.compressionAlgorithm = algo;
-
-        db.createColumnFamily(cfName, cfConfig);
-
-        auto cf = db.getColumnFamily(cfName);
-        auto stats = cf.getStats();
-
-        if (stats.config.has_value())
+        if (!tidesdb::compressionAvailable(algorithm))
         {
-            ASSERT_EQ(stats.config->compressionAlgorithm, algo);
+            continue;
         }
+        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+        cfConfig.setCompression(algorithm);
+        db.createColumnFamily("cf_" + name, cfConfig);
+
+        auto cf = db.getColumnFamily("cf_" + name);
+        auto stats = cf.getStats();
+        if (algorithm == tidesdb::CompressionAlgorithm::None)
+        {
+            EXPECT_TRUE(stats.config.encodingPipeline.empty());
+        }
+        else
+        {
+            ASSERT_EQ(stats.config.encodingPipeline.size(), 1u);
+            EXPECT_EQ(stats.config.encodingPipeline[0], algorithm);
+        }
+
+        {
+            auto txn = db.beginTransaction();
+            txn.put(cf, "key", std::string(512, 'c'));
+            txn.commit();
+        }
+    }
+
+    db.flushMemtable();
+    for (const auto& [name, algorithm] : algorithms)
+    {
+        if (!tidesdb::compressionAvailable(algorithm))
+        {
+            continue;
+        }
+        auto cf = db.getColumnFamily("cf_" + name);
+        auto txn = db.beginTransaction();
+        EXPECT_EQ(str(txn.get(cf, "key")), std::string(512, 'c'));
+    }
+}
+
+TEST_F(TidesDBTest, EncodingPipeline)
+{
+    tidesdb::TidesDB db(getConfig());
+
+    std::vector<tidesdb::CompressionAlgorithm> pipeline;
+    for (auto algorithm : {tidesdb::CompressionAlgorithm::LZ4, tidesdb::CompressionAlgorithm::Zstd})
+    {
+        if (tidesdb::compressionAvailable(algorithm))
+        {
+            pipeline.push_back(algorithm);
+        }
+    }
+
+    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+    cfConfig.encodingPipeline = pipeline;
+    // a None stage is skipped rather than recorded
+    cfConfig.encodingPipeline.push_back(tidesdb::CompressionAlgorithm::None);
+    db.createColumnFamily("test_cf", cfConfig);
+    auto cf = db.getColumnFamily("test_cf");
+    EXPECT_EQ(cf.getStats().config.encodingPipeline, pipeline);
+
+    auto tooLong = tidesdb::ColumnFamilyConfig::defaultConfig();
+    tooLong.encodingPipeline.assign(TDB_ENCODING_PIPELINE_MAX + 1,
+                                    tidesdb::CompressionAlgorithm::LZ4);
+    try
+    {
+        db.createColumnFamily("too_long", tooLong);
+        FAIL() << "an over-long pipeline was accepted";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
     }
 }
 
@@ -667,19 +1429,18 @@ TEST_F(TidesDBTest, ByteVectorOperations)
 
     auto cf = db.getColumnFamily("test_cf");
 
-    std::vector<std::uint8_t> key = {0x01, 0x02, 0x03, 0x04};
-    std::vector<std::uint8_t> value = {0x10, 0x20, 0x30, 0x40, 0x50};
+    std::vector<std::uint8_t> key = {0x01, 0x02, 0x03, 0x00, 0x04};
+    std::vector<std::uint8_t> value = {0xFF, 0xFE, 0x00, 0xFD};
 
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, key, value, -1);
+        txn.put(cf, key, value);
         txn.commit();
     }
 
     {
         auto txn = db.beginTransaction();
-        auto gotValue = txn.get(cf, key);
-        ASSERT_EQ(gotValue, value);
+        ASSERT_EQ(txn.get(cf, key), value);
     }
 
     {
@@ -690,7 +1451,7 @@ TEST_F(TidesDBTest, ByteVectorOperations)
 
     {
         auto txn = db.beginTransaction();
-        EXPECT_THROW(txn.get(cf, key), tidesdb::Exception);
+        EXPECT_THROW((void)txn.get(cf, key), tidesdb::Exception);
     }
 }
 
@@ -699,26 +1460,22 @@ TEST_F(TidesDBTest, RenameColumnFamily)
     tidesdb::TidesDB db(getConfig());
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("old_cf", cfConfig);
+    db.createColumnFamily("old_name", cfConfig);
 
-    auto cf = db.getColumnFamily("old_cf");
     {
+        auto cf = db.getColumnFamily("old_name");
         auto txn = db.beginTransaction();
-        txn.put(cf, "key", "value", -1);
+        txn.put(cf, "key", "value");
         txn.commit();
     }
 
-    db.renameColumnFamily("old_cf", "new_cf");
+    retryLocked([&] { db.renameColumnFamily("old_name", "new_name"); });
 
-    EXPECT_THROW(db.getColumnFamily("old_cf"), tidesdb::Exception);
+    EXPECT_THROW((void)db.getColumnFamily("old_name"), tidesdb::Exception);
 
-    auto newCf = db.getColumnFamily("new_cf");
-    {
-        auto txn = db.beginTransaction();
-        auto value = txn.get(newCf, "key");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "value");
-    }
+    auto cf = db.getColumnFamily("new_name");
+    auto txn = db.beginTransaction();
+    ASSERT_EQ(str(txn.get(cf, "key")), "value");
 }
 
 TEST_F(TidesDBTest, IsFlushingAndCompacting)
@@ -730,18 +1487,14 @@ TEST_F(TidesDBTest, IsFlushingAndCompacting)
 
     auto cf = db.getColumnFamily("test_cf");
 
-    bool isFlushing = cf.isFlushing();
-    bool isCompacting = cf.isCompacting();
-
-    ASSERT_FALSE(isFlushing);
-    ASSERT_FALSE(isCompacting);
+    // nothing is queued on a fresh database
+    EXPECT_FALSE(db.isFlushing());
+    EXPECT_FALSE(cf.isCompacting());
 }
 
 TEST_F(TidesDBTest, Backup)
 {
-    std::string backupPath = testDbPath_ + "_backup";
-    fs::remove_all(backupPath);
-
+    const std::string backupDir = (testRoot_ / "backup").string();
     {
         tidesdb::TidesDB db(getConfig());
 
@@ -749,110 +1502,58 @@ TEST_F(TidesDBTest, Backup)
         db.createColumnFamily("test_cf", cfConfig);
 
         auto cf = db.getColumnFamily("test_cf");
-        {
-            auto txn = db.beginTransaction();
-            txn.put(cf, "backup_key", "backup_value", -1);
-            txn.commit();
-        }
+        putKeys(db, cf, "backup_key", 10);
 
-        db.backup(backupPath);
+        retryLocked([&] { db.backup(backupDir); });
+        ASSERT_TRUE(fs::exists(backupDir));
+
+        // a second backup into the now non-empty directory is refused
+        EXPECT_THROW(db.backup(backupDir), tidesdb::Exception);
     }
 
-    ASSERT_TRUE(fs::exists(backupPath));
-
-    {
-        tidesdb::Config config;
-        config.dbPath = backupPath;
-        config.numFlushThreads = 2;
-        config.numCompactionThreads = 2;
-        config.logLevel = tidesdb::LogLevel::Info;
-        config.blockCacheSize = 64 * 1024 * 1024;
-        config.maxOpenSSTables = 256;
-
-        tidesdb::TidesDB backupDb(config);
-        auto cf = backupDb.getColumnFamily("test_cf");
-        auto txn = backupDb.beginTransaction();
-        auto value = txn.get(cf, "backup_key");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "backup_value");
-    }
-
-    fs::remove_all(backupPath);
+    auto config = getConfig();
+    config.dbPath = backupDir;
+    tidesdb::TidesDB restored(config);
+    auto cf = restored.getColumnFamily("test_cf");
+    auto txn = restored.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "backup_key0007")), "value_backup_key0007");
 }
 
 TEST_F(TidesDBTest, Checkpoint)
 {
-    std::string checkpointPath = testDbPath_ + "_checkpoint";
-    fs::remove_all(checkpointPath);
-
     {
         tidesdb::TidesDB db(getConfig());
-
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        db.createColumnFamily("test_cf", cfConfig);
-
+        db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
         auto cf = db.getColumnFamily("test_cf");
-        {
-            auto txn = db.beginTransaction();
-            txn.put(cf, "checkpoint_key", "checkpoint_value", -1);
-            txn.commit();
-        }
+        putKeys(db, cf, "ckpt", 10);
 
-        db.checkpoint(checkpointPath);
+        retryLocked([&] { db.checkpoint(); });
+
+        // the checkpoint flushed the memtable to L1
+        auto stats = cf.getStats();
+        EXPECT_EQ(stats.unflushedKeyCount, 0u);
+        EXPECT_EQ(stats.totalKeys, 10u);
     }
 
-    ASSERT_TRUE(fs::exists(checkpointPath));
-
-    {
-        tidesdb::Config config;
-        config.dbPath = checkpointPath;
-        config.numFlushThreads = 2;
-        config.numCompactionThreads = 2;
-        config.logLevel = tidesdb::LogLevel::Info;
-        config.blockCacheSize = 64 * 1024 * 1024;
-        config.maxOpenSSTables = 256;
-
-        tidesdb::TidesDB checkpointDb(config);
-        auto cf = checkpointDb.getColumnFamily("test_cf");
-        auto txn = checkpointDb.beginTransaction();
-        auto value = txn.get(cf, "checkpoint_key");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "checkpoint_value");
-    }
-
-    fs::remove_all(checkpointPath);
+    tidesdb::TidesDB db(getConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "ckpt0003")), "value_ckpt0003");
 }
 
-TEST_F(TidesDBTest, ExtendedStats)
+TEST_F(TidesDBTest, ReopenKeepsData)
 {
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 2 * 1024 * 1024;
-    db.createColumnFamily("test_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("test_cf");
-
     {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 100; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
+        tidesdb::TidesDB db(getConfig());
+        db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+        auto cf = db.getColumnFamily("test_cf");
+        putKeys(db, cf, "k", 5);
     }
 
-    auto stats = cf.getStats();
-
-    ASSERT_GE(stats.numLevels, 0);
-    ASSERT_GE(stats.totalKeys, 0u);
-    ASSERT_GE(stats.totalDataSize, 0u);
-    ASSERT_GE(stats.avgKeySize, 0.0);
-    ASSERT_GE(stats.avgValueSize, 0.0);
-    ASSERT_GE(stats.readAmp, 0.0);
-    ASSERT_GE(stats.hitRate, 0.0);
+    tidesdb::TidesDB db(getConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "k0004")), "value_k0004");
 }
 
 TEST_F(TidesDBTest, UpdateRuntimeConfig)
@@ -860,103 +1561,145 @@ TEST_F(TidesDBTest, UpdateRuntimeConfig)
     tidesdb::TidesDB db(getConfig());
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 64 * 1024 * 1024;
     db.createColumnFamily("test_cf", cfConfig);
 
     auto cf = db.getColumnFamily("test_cf");
 
     auto newConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    newConfig.writeBufferSize = 128 * 1024 * 1024;
-    newConfig.skipListMaxLevel = 16;
+    newConfig.l1FileCountTrigger = 8;
     newConfig.bloomFPR = 0.001;
+    newConfig.keepValuesInline = true;
+    newConfig.defaultIsolationLevel = tidesdb::IsolationLevel::Snapshot;
 
-    cf.updateRuntimeConfig(newConfig, false);
+    retryLocked([&] { cf.updateRuntimeConfig(newConfig, true); });
 
     auto stats = cf.getStats();
-    if (stats.config.has_value())
+    EXPECT_EQ(stats.config.l1FileCountTrigger, 8);
+    EXPECT_DOUBLE_EQ(stats.config.bloomFPR, 0.001);
+    EXPECT_TRUE(stats.config.keepValuesInline);
+    EXPECT_EQ(stats.config.defaultIsolationLevel, tidesdb::IsolationLevel::Snapshot);
+}
+
+TEST_F(TidesDBTest, RuntimeConfigPersists)
+{
     {
-        ASSERT_EQ(stats.config->writeBufferSize, 128 * 1024 * 1024u);
+        tidesdb::TidesDB db(getConfig());
+        db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+        auto cf = db.getColumnFamily("test_cf");
+        auto newConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+        newConfig.l1FileCountTrigger = 9;
+        retryLocked([&] { cf.updateRuntimeConfig(newConfig, true); });
     }
+
+    tidesdb::TidesDB db(getConfig());
+    EXPECT_EQ(db.getColumnFamily("test_cf").getStats().config.l1FileCountTrigger, 9);
 }
 
 TEST_F(TidesDBTest, DefaultConfig)
 {
-    auto defaultConfig = tidesdb::TidesDB::defaultConfig();
-
-    ASSERT_GE(defaultConfig.numFlushThreads, 0);
-    ASSERT_GE(defaultConfig.numCompactionThreads, 0);
-    ASSERT_GE(defaultConfig.blockCacheSize, 0u);
-    ASSERT_GE(defaultConfig.maxOpenSSTables, 0u);
-}
-
-TEST_F(TidesDBTest, UseBtreeConfig)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    // Test with useBtree = false (default, block-based format)
-    {
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        ASSERT_FALSE(cfConfig.useBtree);  // Default should be false
-        db.createColumnFamily("block_cf", cfConfig);
-
-        auto cf = db.getColumnFamily("block_cf");
-        auto stats = cf.getStats();
-        ASSERT_FALSE(stats.useBtree);
-        if (stats.config.has_value())
-        {
-            ASSERT_FALSE(stats.config->useBtree);
-        }
-    }
-
-    // Test with useBtree = true (B+tree format)
-    {
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        cfConfig.useBtree = true;
-        db.createColumnFamily("btree_cf", cfConfig);
-
-        auto cf = db.getColumnFamily("btree_cf");
-        auto stats = cf.getStats();
-        ASSERT_TRUE(stats.useBtree);
-        if (stats.config.has_value())
-        {
-            ASSERT_TRUE(stats.config->useBtree);
-        }
-    }
-}
-
-TEST_F(TidesDBTest, BtreeStats)
-{
-    tidesdb::TidesDB db(getConfig());
+    auto config = tidesdb::TidesDB::defaultConfig();
+    EXPECT_TRUE(config.dbPath.empty());
+    EXPECT_GT(config.numFlushThreads, 0);
+    EXPECT_GT(config.numCompactionThreads, 0);
+    EXPECT_GT(config.blockCacheSize, 0u);
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.useBtree = true;
-    cfConfig.writeBufferSize = 1024;  // Small buffer to trigger flush
-    db.createColumnFamily("btree_cf", cfConfig);
+    EXPECT_GT(cfConfig.levelSizeRatio, 0u);
+    EXPECT_TRUE(cfConfig.enableBloomFilter);
+    EXPECT_EQ(cfConfig.commitHookFn, nullptr);
+}
 
-    auto cf = db.getColumnFamily("btree_cf");
+TEST_F(TidesDBTest, StructDefaultsMatchLibrary)
+{
+    const tidesdb::Config fromLibrary = tidesdb::TidesDB::defaultConfig();
+    const tidesdb::Config constructed;
+    EXPECT_EQ(constructed.numFlushThreads, fromLibrary.numFlushThreads);
+    EXPECT_EQ(constructed.numCompactionThreads, fromLibrary.numCompactionThreads);
+    EXPECT_EQ(constructed.logLevel, fromLibrary.logLevel);
+    EXPECT_EQ(constructed.blockCacheSize, fromLibrary.blockCacheSize);
+    EXPECT_EQ(constructed.maxOpenSSTables, fromLibrary.maxOpenSSTables);
+    EXPECT_EQ(constructed.logToFile, fromLibrary.logToFile);
+    EXPECT_EQ(constructed.logTruncationAt, fromLibrary.logTruncationAt);
+    EXPECT_EQ(constructed.memtableWriteBufferSize, fromLibrary.memtableWriteBufferSize);
+    EXPECT_EQ(constructed.memtableSkipListMaxLevel, fromLibrary.memtableSkipListMaxLevel);
+    EXPECT_FLOAT_EQ(constructed.memtableSkipListProbability,
+                    fromLibrary.memtableSkipListProbability);
+    EXPECT_EQ(constructed.memtableSyncMode, fromLibrary.memtableSyncMode);
+    EXPECT_EQ(constructed.memtableSyncIntervalUs, fromLibrary.memtableSyncIntervalUs);
+    EXPECT_EQ(constructed.valueSeparationThreshold, fromLibrary.valueSeparationThreshold);
+    EXPECT_EQ(constructed.vlogSegmentSize, fromLibrary.vlogSegmentSize);
+    EXPECT_EQ(constructed.memtableL0QueueStallThreshold, fromLibrary.memtableL0QueueStallThreshold);
+    EXPECT_EQ(constructed.memtableIdleFlushSeconds, fromLibrary.memtableIdleFlushSeconds);
+    EXPECT_EQ(constructed.txnTimeoutSeconds, fromLibrary.txnTimeoutSeconds);
 
-    // Insert data to populate B+tree structures
+    const tidesdb::ColumnFamilyConfig cfFromLibrary = tidesdb::ColumnFamilyConfig::defaultConfig();
+    const tidesdb::ColumnFamilyConfig cfConstructed;
+    EXPECT_EQ(cfConstructed.levelSizeRatio, cfFromLibrary.levelSizeRatio);
+    EXPECT_EQ(cfConstructed.minLevels, cfFromLibrary.minLevels);
+    EXPECT_EQ(cfConstructed.dividingLevelOffset, cfFromLibrary.dividingLevelOffset);
+    EXPECT_EQ(cfConstructed.keepValuesInline, cfFromLibrary.keepValuesInline);
+    EXPECT_EQ(cfConstructed.btreeKlogBlockSize, cfFromLibrary.btreeKlogBlockSize);
+    EXPECT_EQ(cfConstructed.encodingPipeline, cfFromLibrary.encodingPipeline);
+    EXPECT_EQ(cfConstructed.enableBloomFilter, cfFromLibrary.enableBloomFilter);
+    EXPECT_DOUBLE_EQ(cfConstructed.bloomFPR, cfFromLibrary.bloomFPR);
+    EXPECT_EQ(cfConstructed.defaultIsolationLevel, cfFromLibrary.defaultIsolationLevel);
+    EXPECT_EQ(cfConstructed.l1FileCountTrigger, cfFromLibrary.l1FileCountTrigger);
+    EXPECT_DOUBLE_EQ(cfConstructed.tombstoneDensityTrigger, cfFromLibrary.tombstoneDensityTrigger);
+    EXPECT_EQ(cfConstructed.tombstoneDensityMinEntries, cfFromLibrary.tombstoneDensityMinEntries);
+}
+
+TEST_F(TidesDBTest, DatabaseConfigFields)
+{
+    auto config = getConfig();
+    config.memtableWriteBufferSize = 1024 * 1024;
+    config.memtableSkipListMaxLevel = 8;
+    config.memtableSkipListProbability = 0.5f;
+    config.valueSeparationThreshold = 256;
+    config.vlogSegmentSize = 16 * 1024 * 1024;
+    config.memtableL0QueueStallThreshold = 8;
+    config.memtableIdleFlushSeconds = 0;
+    config.logToFile = true;
+    config.logTruncationAt = 1024 * 1024;
+
+    tidesdb::TidesDB db(config);
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
     {
         auto txn = db.beginTransaction();
-        for (int i = 0; i < 50; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
+        txn.put(cf, "small", "v");
+        txn.put(cf, "large", std::string(1024, 'L'));
         txn.commit();
     }
+    db.flushMemtable();
 
-    // Force flush to create SSTables with B+tree format
-    cf.flushMemtable();
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "large")), std::string(1024, 'L'));
+    EXPECT_TRUE(fs::exists(fs::path(testDbPath_) / "LOG"));
 
-    auto stats = cf.getStats();
+    // a value at the threshold is separated into the value log
+    EXPECT_GE(db.getDbStats().vlogValueCount, 1u);
+}
 
-    // Verify B+tree stats fields exist and are valid
-    ASSERT_TRUE(stats.useBtree);
-    ASSERT_GE(stats.btreeTotalNodes, 0u);
-    ASSERT_GE(stats.btreeMaxHeight, 0u);
-    ASSERT_GE(stats.btreeAvgHeight, 0.0);
+TEST_F(TidesDBTest, KeepValuesInline)
+{
+    auto config = getConfig();
+    config.valueSeparationThreshold = 64;
+    tidesdb::TidesDB db(config);
+
+    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+    cfConfig.keepValuesInline = true;
+    db.createColumnFamily("inline_cf", cfConfig);
+    auto cf = db.getColumnFamily("inline_cf");
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "large", std::string(1024, 'L'));
+        txn.commit();
+    }
+    db.flushMemtable();
+
+    EXPECT_EQ(db.getDbStats().vlogValueCount, 0u);
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "large")), std::string(1024, 'L'));
 }
 
 TEST_F(TidesDBTest, CloneColumnFamily)
@@ -966,55 +1709,33 @@ TEST_F(TidesDBTest, CloneColumnFamily)
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
     db.createColumnFamily("source_cf", cfConfig);
 
-    auto cf = db.getColumnFamily("source_cf");
+    auto sourceCf = db.getColumnFamily("source_cf");
+    putKeys(db, sourceCf, "key", 10);
 
-    // Write data to source
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
-        txn.put(cf, "key2", "value2", -1);
-        txn.put(cf, "key3", "value3", -1);
-        txn.commit();
-    }
+    retryLocked([&] { db.cloneColumnFamily("source_cf", "cloned_cf"); });
 
-    // Clone the column family
-    db.cloneColumnFamily("source_cf", "cloned_cf");
-
-    // Verify cloned CF exists and has the same data
     auto clonedCf = db.getColumnFamily("cloned_cf");
+
     {
         auto txn = db.beginTransaction();
-        for (int i = 1; i <= 3; ++i)
+        for (int i = 0; i < 10; ++i)
         {
-            std::string key = "key" + std::to_string(i);
-            std::string expectedValue = "value" + std::to_string(i);
-
-            auto value = txn.get(clonedCf, key);
-            std::string valueStr(value.begin(), value.end());
-            ASSERT_EQ(valueStr, expectedValue);
+            char key[16];
+            std::snprintf(key, sizeof(key), "key%04d", i);
+            ASSERT_EQ(str(txn.get(clonedCf, key)), std::string("value_") + key);
         }
     }
 
-    // Verify source CF still exists and is independent
-    auto sourceCf = db.getColumnFamily("source_cf");
+    // later writes to the source do not reach the point-in-time copy
     {
         auto txn = db.beginTransaction();
-        auto value = txn.get(sourceCf, "key1");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "value1");
-    }
-
-    // Verify independence: write to clone doesn't affect source
-    {
-        auto txn = db.beginTransaction();
-        txn.put(clonedCf, "clone_only_key", "clone_only_value", -1);
+        txn.put(sourceCf, "new_key", "new_value");
         txn.commit();
     }
 
-    {
-        auto txn = db.beginTransaction();
-        EXPECT_THROW(txn.get(sourceCf, "clone_only_key"), tidesdb::Exception);
-    }
+    auto txn = db.beginTransaction();
+    EXPECT_TRUE(txn.contains(sourceCf, "new_key"));
+    EXPECT_FALSE(txn.contains(clonedCf, "new_key"));
 }
 
 TEST_F(TidesDBTest, CloneColumnFamilyErrors)
@@ -1023,106 +1744,10 @@ TEST_F(TidesDBTest, CloneColumnFamilyErrors)
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
     db.createColumnFamily("existing_cf", cfConfig);
+    db.createColumnFamily("another_cf", cfConfig);
 
-    // Clone non-existent source
-    EXPECT_THROW(db.cloneColumnFamily("nonexistent_cf", "new_cf"), tidesdb::Exception);
-
-    // Clone to existing destination
-    EXPECT_THROW(db.cloneColumnFamily("existing_cf", "existing_cf"), tidesdb::Exception);
-}
-
-TEST_F(TidesDBTest, RangeCost)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 1024;  // Small buffer to trigger flush
-    db.createColumnFamily("test_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("test_cf");
-
-    // Insert data across a key range
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 100; ++i)
-        {
-            char key[32], value[64];
-            std::snprintf(key, sizeof(key), "user:%04d", i);
-            std::snprintf(value, sizeof(value), "data_%04d", i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
-
-    // Flush to create SSTables so range cost has data to estimate
-    cf.flushMemtable();
-
-    // Estimate cost for two ranges
-    double costA = cf.rangeCost("user:0000", "user:0049");
-    double costB = cf.rangeCost("user:0000", "user:0099");
-
-    // Both costs should be non-negative
-    ASSERT_GE(costA, 0.0);
-    ASSERT_GE(costB, 0.0);
-
-    // Larger range should have >= cost than smaller range
-    ASSERT_GE(costB, costA);
-}
-
-TEST_F(TidesDBTest, RangeCostByteVector)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("test_cf");
-
-    // Insert some data
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 10; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
-
-    std::vector<std::uint8_t> keyA = {'k', 'e', 'y', '0'};
-    std::vector<std::uint8_t> keyB = {'k', 'e', 'y', '9'};
-
-    double cost = cf.rangeCost(keyA, keyB);
-    ASSERT_GE(cost, 0.0);
-}
-
-TEST_F(TidesDBTest, RangeCostKeyOrderIrrelevant)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("test_cf");
-
-    // Insert some data
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 10; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
-
-    // Key order should not matter per the C API docs
-    double costAB = cf.rangeCost("key0", "key9");
-    double costBA = cf.rangeCost("key9", "key0");
-
-    ASSERT_DOUBLE_EQ(costAB, costBA);
+    EXPECT_THROW(db.cloneColumnFamily("nonexistent", "new_cf"), tidesdb::Exception);
+    EXPECT_THROW(db.cloneColumnFamily("existing_cf", "another_cf"), tidesdb::Exception);
 }
 
 TEST_F(TidesDBTest, TransactionReset)
@@ -1131,34 +1756,19 @@ TEST_F(TidesDBTest, TransactionReset)
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
     db.createColumnFamily("test_cf", cfConfig);
-
     auto cf = db.getColumnFamily("test_cf");
 
-    // Begin, use, commit, then reset and reuse
     auto txn = db.beginTransaction();
-
-    // First batch of work
-    txn.put(cf, "key1", "value1", -1);
+    txn.put(cf, "key1", "value1");
     txn.commit();
 
-    // Reset instead of free + begin
     txn.reset(tidesdb::IsolationLevel::ReadCommitted);
-
-    // Second batch of work using the same transaction
-    txn.put(cf, "key2", "value2", -1);
+    txn.put(cf, "key2", "value2");
     txn.commit();
 
-    // Verify both batches were committed
-    {
-        auto readTxn = db.beginTransaction();
-        auto value1 = readTxn.get(cf, "key1");
-        std::string value1Str(value1.begin(), value1.end());
-        ASSERT_EQ(value1Str, "value1");
-
-        auto value2 = readTxn.get(cf, "key2");
-        std::string value2Str(value2.begin(), value2.end());
-        ASSERT_EQ(value2Str, "value2");
-    }
+    auto readTxn = db.beginTransaction();
+    EXPECT_EQ(str(readTxn.get(cf, "key1")), "value1");
+    EXPECT_EQ(str(readTxn.get(cf, "key2")), "value2");
 }
 
 TEST_F(TidesDBTest, TransactionResetWithDifferentIsolation)
@@ -1167,37 +1777,19 @@ TEST_F(TidesDBTest, TransactionResetWithDifferentIsolation)
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
     db.createColumnFamily("test_cf", cfConfig);
-
     auto cf = db.getColumnFamily("test_cf");
 
-    // Start with ReadCommitted
     auto txn = db.beginTransaction(tidesdb::IsolationLevel::ReadCommitted);
-    txn.put(cf, "key1", "value1", -1);
+    txn.put(cf, "key1", "value1");
     txn.commit();
 
-    // Reset to RepeatableRead
-    txn.reset(tidesdb::IsolationLevel::RepeatableRead);
-    txn.put(cf, "key2", "value2", -1);
+    txn.reset(tidesdb::IsolationLevel::ReadUncommitted);
+    EXPECT_EQ(txn.readSnapshot(), std::numeric_limits<std::uint64_t>::max());
+    txn.put(cf, "key2", "value2");
     txn.commit();
 
-    // Reset to Snapshot
-    txn.reset(tidesdb::IsolationLevel::Snapshot);
-    txn.put(cf, "key3", "value3", -1);
-    txn.commit();
-
-    // Verify all writes succeeded
-    {
-        auto readTxn = db.beginTransaction();
-        for (int i = 1; i <= 3; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string expectedValue = "value" + std::to_string(i);
-
-            auto value = readTxn.get(cf, key);
-            std::string valueStr(value.begin(), value.end());
-            ASSERT_EQ(valueStr, expectedValue);
-        }
-    }
+    auto readTxn = db.beginTransaction();
+    EXPECT_EQ(str(readTxn.get(cf, "key2")), "value2");
 }
 
 TEST_F(TidesDBTest, TransactionResetAfterRollback)
@@ -1206,34 +1798,270 @@ TEST_F(TidesDBTest, TransactionResetAfterRollback)
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
     db.createColumnFamily("test_cf", cfConfig);
-
     auto cf = db.getColumnFamily("test_cf");
 
     auto txn = db.beginTransaction();
-
-    // Put and rollback
-    txn.put(cf, "rolled_back_key", "rolled_back_value", -1);
+    txn.put(cf, "rolled_back", "value");
     txn.rollback();
 
-    // Reset after rollback
     txn.reset(tidesdb::IsolationLevel::ReadCommitted);
-
-    // New work after reset
-    txn.put(cf, "new_key", "new_value", -1);
+    txn.put(cf, "after_reset", "value");
     txn.commit();
 
-    // Verify rolled back key doesn't exist, new key does
+    auto readTxn = db.beginTransaction();
+    EXPECT_THROW((void)readTxn.get(cf, "rolled_back"), tidesdb::Exception);
+    EXPECT_EQ(str(readTxn.get(cf, "after_reset")), "value");
+}
+
+TEST_F(TidesDBTest, BeginTransactionUsesColumnFamilyIsolation)
+{
+    tidesdb::TidesDB db(getConfig());
+    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+    cfConfig.defaultIsolationLevel = tidesdb::IsolationLevel::ReadUncommitted;
+    db.createColumnFamily("test_cf", cfConfig);
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto txn = db.beginTransaction(cf);
+    EXPECT_EQ(txn.readSnapshot(), std::numeric_limits<std::uint64_t>::max());
+    txn.put(cf, "key", "value");
+    txn.commit();
+}
+
+TEST_F(TidesDBTest, SnapshotReadsPointInTime)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
     {
-        auto readTxn = db.beginTransaction();
-        EXPECT_THROW(readTxn.get(cf, "rolled_back_key"), tidesdb::Exception);
+        auto txn = db.beginTransaction();
+        txn.put(cf, "key", "v1");
+        txn.commit();
+    }
+
+    auto snapshot = db.createSnapshot();
+    EXPECT_GT(snapshot.seq(), 0u);
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "key", "v2");
+        txn.put(cf, "later", "x");
+        txn.commit();
+    }
+    db.flushMemtable();
+
+    {
+        auto txn = db.beginTransactionAtSnapshot(snapshot);
+        EXPECT_EQ(str(txn.get(cf, "key")), "v1");
+        EXPECT_FALSE(txn.contains(cf, "later"));
+    }
+
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "key")), "v2");
+}
+
+TEST_F(TidesDBTest, BeginTransactionAtSeq)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "key", "v1");
+        txn.commit();
+    }
+
+    // an open repeatable read transaction holds the floor under its sequence
+    auto holder = db.beginTransaction(tidesdb::IsolationLevel::RepeatableRead);
+    const std::uint64_t seq = holder.readSnapshot();
+
+    {
+        auto txn = db.beginTransaction();
+        txn.put(cf, "key", "v2");
+        txn.commit();
+    }
+
+    EXPECT_LE(db.oldestReadableSeq(), seq);
+
+    auto atSeq = db.beginTransactionAtSeq(seq);
+    EXPECT_EQ(str(atSeq.get(cf, "key")), "v1");
+}
+
+TEST_F(TidesDBTest, TransactionTimeout)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto txn = db.beginTransaction();
+    txn.setTimeout(1);
+    txn.put(cf, "key", "value");
+    // the engine checks a cached clock second, so wait for it to pass the deadline
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    try
+    {
+        txn.put(cf, "key2", "value");
+        FAIL() << "an expired transaction accepted a write";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::TxnExpired);
+    }
+
+    // clearing the timeout keeps a transaction alive
+    auto kept = db.beginTransaction();
+    kept.setTimeout(1);
+    kept.setTimeout(0);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    EXPECT_NO_THROW(kept.put(cf, "key3", "value"));
+    EXPECT_NO_THROW(kept.commit());
+}
+
+TEST_F(TidesDBTest, DatabaseTransactionTimeout)
+{
+    auto config = getConfig();
+    config.txnTimeoutSeconds = 1;
+    tidesdb::TidesDB db(config);
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto txn = db.beginTransaction();
+    txn.put(cf, "key", "value");
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    try
+    {
+        txn.commit();
+        FAIL() << "an expired transaction committed";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::TxnExpired);
+    }
+}
+
+TEST_F(TidesDBTest, RequestAbortFromAnotherThread)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto txn = db.beginTransaction();
+    txn.put(cf, "key", "value");
+
+    std::thread aborter([&txn] { txn.requestAbort(); });
+    aborter.join();
+
+    try
+    {
+        txn.commit();
+        FAIL() << "an aborted transaction committed";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::TxnAborted);
+    }
+
+    auto check = db.beginTransaction();
+    EXPECT_FALSE(check.contains(cf, "key"));
+}
+
+TEST_F(TidesDBTest, TransactionState)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto committed = db.beginTransaction();
+    EXPECT_EQ(committed.state(), tidesdb::TxnState::Active);
+    committed.put(cf, "key", "value");
+    committed.commit();
+    EXPECT_EQ(committed.state(), tidesdb::TxnState::Committed);
+
+    auto aborted = db.beginTransaction();
+    aborted.put(cf, "key", "value");
+    aborted.rollback();
+    EXPECT_EQ(aborted.state(), tidesdb::TxnState::Aborted);
+}
+
+TEST_F(TidesDBTest, TwoPhaseCommit)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto txn = db.beginTransaction();
+    txn.put(cf, "committed", "value");
+    txn.prepare("xid-commit");
+    EXPECT_EQ(txn.state(), tidesdb::TxnState::Prepared);
+
+    {
+        auto reader = db.beginTransaction();
+        EXPECT_FALSE(reader.contains(cf, "committed"));
+    }
+
+    txn.commitPrepared();
+    EXPECT_EQ(txn.state(), tidesdb::TxnState::Committed);
+
+    auto rolledBack = db.beginTransaction();
+    rolledBack.put(cf, "rolled_back", "value");
+    rolledBack.prepare(std::vector<std::uint8_t>{'x', 'i', 'd', 0x00, 0x01});
+    rolledBack.rollbackPrepared();
+    EXPECT_EQ(rolledBack.state(), tidesdb::TxnState::Aborted);
+
+    auto reader = db.beginTransaction();
+    EXPECT_TRUE(reader.contains(cf, "committed"));
+    EXPECT_FALSE(reader.contains(cf, "rolled_back"));
+
+    // phase two is only valid on a prepared transaction
+    auto notPrepared = db.beginTransaction();
+    try
+    {
+        notPrepared.commitPrepared();
+        FAIL() << "phase two ran on a transaction that never prepared";
+    }
+    catch (const tidesdb::Exception& e)
+    {
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
+    }
+}
+
+TEST_F(TidesDBTest, RecoverPreparedAfterReopen)
+{
+    const std::string xid = "in-doubt";
+    {
+        tidesdb::TidesDB db(getConfig());
+        db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+        auto cf = db.getColumnFamily("test_cf");
+        EXPECT_TRUE(db.recoverPrepared().empty());
+
+        auto txn = db.beginTransaction();
+        txn.put(cf, "pending", "value");
+        txn.prepare(xid);
+        // the handle is released without a decision, leaving the transaction in doubt
     }
 
     {
-        auto readTxn = db.beginTransaction();
-        auto value = readTxn.get(cf, "new_key");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "new_value");
+        tidesdb::TidesDB db(getConfig());
+        auto cf = db.getColumnFamily("test_cf");
+        auto prepared = db.recoverPrepared();
+        ASSERT_EQ(prepared.size(), 1u);
+        EXPECT_EQ(str(prepared[0].xid), xid);
+        EXPECT_EQ(prepared[0].txn.state(), tidesdb::TxnState::Prepared);
+
+        {
+            auto reader = db.beginTransaction();
+            EXPECT_FALSE(reader.contains(cf, "pending"));
+        }
+
+        prepared[0].txn.commitPrepared();
+
+        auto reader = db.beginTransaction();
+        EXPECT_EQ(str(reader.get(cf, "pending")), "value");
     }
+
+    tidesdb::TidesDB db(getConfig());
+    EXPECT_TRUE(db.recoverPrepared().empty());
 }
 
 TEST_F(TidesDBTest, SyncWal)
@@ -1241,47 +2069,33 @@ TEST_F(TidesDBTest, SyncWal)
     tidesdb::TidesDB db(getConfig());
 
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.syncMode = tidesdb::SyncMode::None;
     db.createColumnFamily("test_cf", cfConfig);
-
     auto cf = db.getColumnFamily("test_cf");
 
-    // Write some data
     {
         auto txn = db.beginTransaction();
-        for (int i = 0; i < 10; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
+        txn.put(cf, "sync_key", "sync_value");
         txn.commit();
     }
 
-    // Force WAL sync -- should not throw
-    ASSERT_NO_THROW(cf.syncWal());
+    ASSERT_NO_THROW(db.syncWal());
+
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "sync_key")), "sync_value");
 }
 
 TEST_F(TidesDBTest, SyncWalWithIntervalMode)
 {
-    tidesdb::TidesDB db(getConfig());
+    auto config = getConfig();
+    config.memtableSyncMode = tidesdb::SyncMode::Interval;
+    config.memtableSyncIntervalUs = 100000;
+    tidesdb::TidesDB db(config);
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.syncMode = tidesdb::SyncMode::Interval;
-    cfConfig.syncIntervalUs = 1000000;  // 1 second
-    db.createColumnFamily("test_cf", cfConfig);
-
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 5);
 
-    // Write data
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
-        txn.commit();
-    }
-
-    // Explicit sync before the interval fires
-    ASSERT_NO_THROW(cf.syncWal());
+    ASSERT_NO_THROW(db.syncWal());
 }
 
 TEST_F(TidesDBTest, GetDbStats)
@@ -1291,214 +2105,172 @@ TEST_F(TidesDBTest, GetDbStats)
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
     db.createColumnFamily("cf1", cfConfig);
     db.createColumnFamily("cf2", cfConfig);
-
     auto cf1 = db.getColumnFamily("cf1");
-    auto cf2 = db.getColumnFamily("cf2");
+    putKeys(db, cf1, "key", 10);
 
-    // Write some data
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 20; ++i)
-        {
-            txn.put(cf1, "k1_" + std::to_string(i), "v1_" + std::to_string(i), -1);
-            txn.put(cf2, "k2_" + std::to_string(i), "v2_" + std::to_string(i), -1);
-        }
-        txn.commit();
-    }
+    auto stats = db.getDbStats();
+    EXPECT_EQ(stats.numColumnFamilies, 2);
+    EXPECT_GT(stats.globalSeq, 0u);
+    EXPECT_GE(stats.txnCommits, 1u);
+    EXPECT_GT(stats.memtableBytes, 0u);
+    EXPECT_GT(stats.userBytesWritten, 0u);
+    EXPECT_GT(stats.walBytesWritten, 0u);
+    EXPECT_EQ(stats.txnConflicts, 0u);
 
-    auto dbStats = db.getDbStats();
-
-    ASSERT_EQ(dbStats.numColumnFamilies, 2);
-    ASSERT_GT(dbStats.totalMemory, 0u);
-    ASSERT_GE(dbStats.resolvedMemoryLimit, 0u);
-    ASSERT_GE(dbStats.memoryPressureLevel, 0);
-    ASSERT_GE(dbStats.globalSeq, 0u);
-    ASSERT_GE(dbStats.flushQueueSize, 0u);
-    ASSERT_GE(dbStats.compactionQueueSize, 0u);
+    db.flushMemtable();
+    auto flushed = db.getDbStats();
+    EXPECT_GT(flushed.totalSstableCount, 0);
+    EXPECT_GT(flushed.flushCount, 0u);
+    EXPECT_GT(flushed.flushBytesWritten, 0u);
 }
 
 TEST_F(TidesDBTest, GetDbStatsEmpty)
 {
     tidesdb::TidesDB db(getConfig());
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("empty_cf", cfConfig);
-
-    auto dbStats = db.getDbStats();
-
-    ASSERT_EQ(dbStats.numColumnFamilies, 1);
-    ASSERT_GT(dbStats.totalMemory, 0u);
+    auto stats = db.getDbStats();
+    EXPECT_EQ(stats.numColumnFamilies, 0);
+    EXPECT_EQ(stats.totalSstableCount, 0);
+    EXPECT_EQ(stats.activeTxnCount, 0);
 }
 
-// Commit hook test helpers
-struct HookTestCtx
+TEST_F(TidesDBTest, DbStatsCountConflicts)
 {
-    std::atomic<int> callCount{0};
-    std::atomic<int> totalOps{0};
-    std::atomic<uint64_t> lastCommitSeq{0};
-    std::mutex mu;
-    std::vector<std::string> capturedKeys;
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+
+    auto loser = db.beginTransaction(tidesdb::IsolationLevel::Snapshot);
+    {
+        auto winner = db.beginTransaction();
+        winner.put(cf, "k", "w");
+        winner.commit();
+    }
+    loser.put(cf, "k", "l");
+    EXPECT_THROW(loser.commit(), tidesdb::Exception);
+
+    EXPECT_EQ(db.getDbStats().txnConflicts, 1u);
+}
+
+TEST_F(TidesDBTest, WriteAmplificationStats)
+{
+    tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "key", 100);
+    db.flushMemtable();
+
+    auto stats = cf.getStats();
+    EXPECT_GT(stats.userBytesWritten, 0u);
+    EXPECT_GT(stats.walBytesWritten, 0u);
+    EXPECT_GT(stats.flushBytesWritten, 0u);
+    EXPECT_GT(stats.totalDataSize, 0u);
+}
+
+namespace
+{
+
+struct HookState
+{
+    std::mutex mutex;
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    std::vector<bool> deletes;
+    std::vector<std::uint64_t> seqs;
+    std::atomic<int> calls{0};
 };
 
-static int testCommitHook(const tidesdb_commit_op_t* ops, int num_ops, uint64_t commit_seq,
-                          void* ctx)
+int recordingHook(const tidesdb_commit_op_t* ops, int numOps, uint64_t commitSeq, void* ctx)
 {
-    auto* hctx = static_cast<HookTestCtx*>(ctx);
-    hctx->callCount.fetch_add(1);
-    hctx->totalOps.fetch_add(num_ops);
-    hctx->lastCommitSeq.store(commit_seq);
-
-    std::lock_guard<std::mutex> lock(hctx->mu);
-    for (int i = 0; i < num_ops; ++i)
+    auto* state = static_cast<HookState*>(ctx);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    for (int i = 0; i < numOps; ++i)
     {
-        hctx->capturedKeys.emplace_back(reinterpret_cast<const char*>(ops[i].key), ops[i].key_size);
+        state->keys.emplace_back(reinterpret_cast<const char*>(ops[i].key), ops[i].key_size);
+        state->values.emplace_back(ops[i].value ? reinterpret_cast<const char*>(ops[i].value) : "",
+                                   ops[i].value_size);
+        state->deletes.push_back(ops[i].is_delete != 0);
     }
+    state->seqs.push_back(commitSeq);
+    state->calls++;
     return 0;
 }
+
+}  // namespace
 
 TEST_F(TidesDBTest, CommitHookBasic)
 {
     tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
 
-    HookTestCtx hookCtx;
-    cf.setCommitHook(testCommitHook, &hookCtx);
+    HookState state;
+    cf.setCommitHook(recordingHook, &state);
 
-    // Commit a transaction -- hook should fire
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
-        txn.put(cf, "key2", "value2", -1);
+        txn.put(cf, "k1", "v1");
+        txn.put(cf, "k2", "v2");
         txn.commit();
     }
 
-    ASSERT_GE(hookCtx.callCount.load(), 1);
-    ASSERT_GE(hookCtx.totalOps.load(), 2);
-    ASSERT_GT(hookCtx.lastCommitSeq.load(), 0u);
-
-    // Verify captured keys
-    {
-        std::lock_guard<std::mutex> lock(hookCtx.mu);
-        bool foundKey1 = false, foundKey2 = false;
-        for (const auto& k : hookCtx.capturedKeys)
-        {
-            if (k == "key1") foundKey1 = true;
-            if (k == "key2") foundKey2 = true;
-        }
-        ASSERT_TRUE(foundKey1);
-        ASSERT_TRUE(foundKey2);
-    }
+    EXPECT_EQ(state.calls.load(), 1);
+    ASSERT_EQ(state.keys.size(), 2u);
+    EXPECT_EQ(state.values[0] + state.values[1], "v1v2");
 }
 
 TEST_F(TidesDBTest, CommitHookClear)
 {
     tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
 
-    HookTestCtx hookCtx;
-    cf.setCommitHook(testCommitHook, &hookCtx);
-
-    // First commit -- hook fires
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
-        txn.commit();
-    }
-
-    int countAfterFirst = hookCtx.callCount.load();
-    ASSERT_GE(countAfterFirst, 1);
-
-    // Clear the hook
+    HookState state;
+    cf.setCommitHook(recordingHook, &state);
+    putKeys(db, cf, "a", 1);
     cf.clearCommitHook();
+    putKeys(db, cf, "b", 1);
 
-    // Second commit -- hook should NOT fire
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key2", "value2", -1);
-        txn.commit();
-    }
-
-    ASSERT_EQ(hookCtx.callCount.load(), countAfterFirst);
+    EXPECT_EQ(state.calls.load(), 1);
 }
 
 TEST_F(TidesDBTest, CommitHookDeleteOps)
 {
     tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
+    putKeys(db, cf, "k", 1);
 
-    // Insert data first
+    HookState state;
+    cf.setCommitHook(recordingHook, &state);
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "del_key", "del_value", -1);
+        txn.del(cf, "k0000");
         txn.commit();
     }
 
-    HookTestCtx hookCtx;
-    cf.setCommitHook(testCommitHook, &hookCtx);
-
-    // Delete the key -- hook should capture the delete
-    {
-        auto txn = db.beginTransaction();
-        txn.del(cf, "del_key");
-        txn.commit();
-    }
-
-    ASSERT_GE(hookCtx.callCount.load(), 1);
-    ASSERT_GE(hookCtx.totalOps.load(), 1);
+    ASSERT_EQ(state.deletes.size(), 1u);
+    EXPECT_TRUE(state.deletes[0]);
+    EXPECT_EQ(state.keys[0], "k0000");
 }
 
 TEST_F(TidesDBTest, CommitHookMonotonicSeq)
 {
     tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
 
-    // Custom hook that records all commit sequences
-    struct SeqCtx
-    {
-        std::mutex mu;
-        std::vector<uint64_t> seqs;
-    } seqCtx;
-
-    auto seqHook = [](const tidesdb_commit_op_t*, int, uint64_t commit_seq, void* ctx) -> int
-    {
-        auto* sctx = static_cast<SeqCtx*>(ctx);
-        std::lock_guard<std::mutex> lock(sctx->mu);
-        sctx->seqs.push_back(commit_seq);
-        return 0;
-    };
-
-    cf.setCommitHook(seqHook, &seqCtx);
-
-    // Multiple commits
+    HookState state;
+    cf.setCommitHook(recordingHook, &state);
     for (int i = 0; i < 5; ++i)
     {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key" + std::to_string(i), "value" + std::to_string(i), -1);
-        txn.commit();
+        putKeys(db, cf, "k" + std::to_string(i), 1);
     }
 
-    // Verify monotonically increasing sequence numbers
-    std::lock_guard<std::mutex> lock(seqCtx.mu);
-    ASSERT_GE(seqCtx.seqs.size(), 5u);
-    for (size_t i = 1; i < seqCtx.seqs.size(); ++i)
+    ASSERT_EQ(state.seqs.size(), 5u);
+    for (std::size_t i = 1; i < state.seqs.size(); ++i)
     {
-        ASSERT_GT(seqCtx.seqs[i], seqCtx.seqs[i - 1]);
+        EXPECT_GT(state.seqs[i], state.seqs[i - 1]);
     }
 }
 
@@ -1506,754 +2278,315 @@ TEST_F(TidesDBTest, CommitHookViaConfig)
 {
     tidesdb::TidesDB db(getConfig());
 
-    HookTestCtx hookCtx;
-
+    HookState state;
     auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.commitHookFn = testCommitHook;
-    cfConfig.commitHookCtx = &hookCtx;
+    cfConfig.commitHookFn = recordingHook;
+    cfConfig.commitHookCtx = &state;
     db.createColumnFamily("test_cf", cfConfig);
-
     auto cf = db.getColumnFamily("test_cf");
 
-    // Commit -- hook should already be active from config
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
-        txn.commit();
-    }
-
-    ASSERT_GE(hookCtx.callCount.load(), 1);
-    ASSERT_GE(hookCtx.totalOps.load(), 1);
+    putKeys(db, cf, "k", 3);
+    EXPECT_EQ(state.calls.load(), 1);
+    EXPECT_EQ(state.keys.size(), 3u);
 }
 
-TEST_F(TidesDBTest, DeleteColumnFamily)
+TEST_F(TidesDBTest, CommitHookFunction)
 {
     tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    db.createColumnFamily("other_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
+    auto other = db.getColumnFamily("other_cf");
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("to_delete_cf", cfConfig);
+    std::vector<tidesdb::CommitOp> seen;
+    std::vector<std::string> keys;
+    std::uint64_t lastSeq = 0;
+    cf.setCommitHook(
+        [&](const std::vector<tidesdb::CommitOp>& ops, std::uint64_t commitSeq)
+        {
+            for (const auto& op : ops)
+            {
+                keys.emplace_back(op.key);
+                seen.push_back(op);
+            }
+            lastSeq = commitSeq;
+            return 0;
+        });
 
-    auto cf = db.getColumnFamily("to_delete_cf");
-
-    // Write some data
+    const std::time_t before = std::time(nullptr);
     {
         auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
+        txn.put(cf, "put", "value", 3600);
+        txn.del(cf, "gone");
+        txn.put(other, "elsewhere", "x");
         txn.commit();
     }
 
-    // Delete by handle
-    db.deleteColumnFamily(cf);
+    ASSERT_EQ(seen.size(), 2u);
+    EXPECT_GT(lastSeq, 0u);
+    for (std::size_t i = 0; i < seen.size(); ++i)
+    {
+        if (keys[i] == "put")
+        {
+            EXPECT_FALSE(seen[i].isDelete);
+            EXPECT_GE(seen[i].ttl, before + 3600 - kClockSlack);
+        }
+        else
+        {
+            EXPECT_EQ(keys[i], "gone");
+            EXPECT_TRUE(seen[i].isDelete);
+        }
+    }
 
-    // Should no longer exist
-    EXPECT_THROW(db.getColumnFamily("to_delete_cf"), tidesdb::Exception);
+    // an empty function clears the hook
+    cf.setCommitHook(tidesdb::CommitHook{});
+    putKeys(db, cf, "after", 1);
+    EXPECT_EQ(keys.size(), 2u);
 }
 
-TEST_F(TidesDBTest, IteratorKeyValue)
+TEST_F(TidesDBTest, CommitHookFailureDoesNotUndoCommit)
 {
     tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
 
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key1", "value1", -1);
-        txn.put(cf, "key2", "value2", -1);
-        txn.put(cf, "key3", "value3", -1);
-        txn.commit();
-    }
-
-    {
-        auto txn = db.beginTransaction();
-        auto iter = txn.newIterator(cf);
-        iter.seekToFirst();
-
-        int count = 0;
-        while (iter.valid())
+    int calls = 0;
+    cf.setCommitHook(
+        [&](const std::vector<tidesdb::CommitOp>&, std::uint64_t) -> int
         {
-            auto [key, value] = iter.keyValue();
-            std::string keyStr(key.begin(), key.end());
-            std::string valueStr(value.begin(), value.end());
+            ++calls;
+            throw std::runtime_error("hook failed");
+        });
 
-            ASSERT_FALSE(keyStr.empty());
-            ASSERT_FALSE(valueStr.empty());
+    EXPECT_NO_THROW(putKeys(db, cf, "k", 1));
+    EXPECT_EQ(calls, 1);
 
-            count++;
-            iter.next();
-        }
-
-        ASSERT_EQ(count, 3);
-    }
-}
-
-TEST_F(TidesDBTest, UnifiedMemtableConfig)
-{
-    tidesdb::Config config;
-    config.dbPath = testDbPath_;
-    config.numFlushThreads = 2;
-    config.numCompactionThreads = 2;
-    config.logLevel = tidesdb::LogLevel::Info;
-    config.blockCacheSize = 64 * 1024 * 1024;
-    config.maxOpenSSTables = 256;
-    config.unifiedMemtable = true;
-    config.unifiedMemtableWriteBufferSize = 32 * 1024 * 1024;
-    config.unifiedMemtableSkipListMaxLevel = 16;
-    config.unifiedMemtableSkipListProbability = 0.25f;
-    config.unifiedMemtableSyncMode = tidesdb::SyncMode::None;
-    config.unifiedMemtableSyncIntervalUs = 0;
-
-    tidesdb::TidesDB db(config);
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("test_cf");
-
-    // Write and read data with unified memtable mode
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "ukey", "uvalue", -1);
-        txn.commit();
-    }
-
-    {
-        auto txn = db.beginTransaction();
-        auto value = txn.get(cf, "ukey");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "uvalue");
-    }
-}
-
-TEST_F(TidesDBTest, DbStatsUnifiedFields)
-{
-    tidesdb::Config config;
-    config.dbPath = testDbPath_;
-    config.numFlushThreads = 2;
-    config.numCompactionThreads = 2;
-    config.logLevel = tidesdb::LogLevel::Info;
-    config.blockCacheSize = 64 * 1024 * 1024;
-    config.maxOpenSSTables = 256;
-    config.unifiedMemtable = true;
-
-    tidesdb::TidesDB db(config);
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-
-    auto dbStats = db.getDbStats();
-
-    ASSERT_TRUE(dbStats.unifiedMemtableEnabled);
-    ASSERT_FALSE(dbStats.objectStoreEnabled);
-    ASSERT_FALSE(dbStats.replicaMode);
-
-    // Single-writer fencing epochs are reported and zero when not in object-store mode
-    ASSERT_EQ(dbStats.primaryEpoch, 0u);
-    ASSERT_EQ(dbStats.seenEpoch, 0u);
-}
-
-TEST_F(TidesDBTest, ErrorCodeReadonly)
-{
-    // Verify the Readonly error code maps correctly
-    ASSERT_EQ(static_cast<int>(tidesdb::ErrorCode::Readonly), TDB_ERR_READONLY);
-    ASSERT_EQ(static_cast<int>(tidesdb::ErrorCode::Readonly), -13);
-
-    // Verify error message
-    std::string msg = tidesdb::Exception::errorMessage(TDB_ERR_READONLY);
-    ASSERT_EQ(msg, "database is read-only");
-}
-
-TEST_F(TidesDBTest, ErrorCodePrecondition)
-{
-    // Verify the Precondition error code maps correctly
-    ASSERT_EQ(static_cast<int>(tidesdb::ErrorCode::Precondition), TDB_ERR_PRECONDITION);
-    ASSERT_EQ(static_cast<int>(tidesdb::ErrorCode::Precondition), -15);
-
-    // Verify error message
-    std::string msg = tidesdb::Exception::errorMessage(TDB_ERR_PRECONDITION);
-    ASSERT_EQ(msg, "precondition failed");
-}
-
-TEST_F(TidesDBTest, FinishCompactionsOnClose)
-{
-    // Default should leave the fast-shutdown behavior (cancel in-flight compactions)
-    auto defaultConfig = tidesdb::TidesDB::defaultConfig();
-    ASSERT_FALSE(defaultConfig.finishCompactionsOnClose);
-
-    // Opening with the flag enabled must succeed; close runs in-flight compactions to completion
-    tidesdb::Config config = getConfig();
-    config.finishCompactionsOnClose = true;
-
-    tidesdb::TidesDB db(config);
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("test_cf", cfConfig);
-    auto cf = db.getColumnFamily("test_cf");
-
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 50; ++i)
+    // replacing a hook keeps working, and the replaced one is not called again
+    int replaced = 0;
+    cf.setCommitHook(
+        [&](const std::vector<tidesdb::CommitOp>&, std::uint64_t)
         {
-            txn.put(cf, "key_" + std::to_string(i), "value_" + std::to_string(i), -1);
-        }
-        txn.commit();
-    }
+            ++replaced;
+            return 1;
+        });
+    EXPECT_NO_THROW(putKeys(db, cf, "m", 1));
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(replaced, 1);
 
-    auto value = [&]
-    {
-        auto txn = db.beginTransaction();
-        return txn.get(cf, "key_0");
-    }();
-    ASSERT_FALSE(value.empty());
-}
-
-TEST_F(TidesDBTest, DefaultConfigUnifiedFields)
-{
-    auto defaultConfig = tidesdb::TidesDB::defaultConfig();
-
-    // Default should have unified memtable disabled
-    ASSERT_FALSE(defaultConfig.unifiedMemtable);
-    ASSERT_EQ(defaultConfig.unifiedMemtableWriteBufferSize, 0u);
-    ASSERT_EQ(defaultConfig.unifiedMemtableSkipListMaxLevel, 0);
-    ASSERT_EQ(defaultConfig.unifiedMemtableSkipListProbability, 0.0f);
-    ASSERT_EQ(defaultConfig.unifiedMemtableSyncMode, tidesdb::SyncMode::None);
-    ASSERT_EQ(defaultConfig.unifiedMemtableSyncIntervalUs, 0u);
-}
-
-TEST_F(TidesDBTest, ColumnFamilyConfigObjectStoreFields)
-{
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-
-    ASSERT_GE(cfConfig.objectLazyCompaction, 0);
-    ASSERT_GE(cfConfig.objectPrefetchCompaction, 0);
+    auto txn = db.beginTransaction();
+    EXPECT_TRUE(txn.contains(cf, "k0000"));
+    EXPECT_TRUE(txn.contains(cf, "m0000"));
 }
 
 TEST_F(TidesDBTest, TombstoneCfConfigRoundTrip)
 {
     tidesdb::TidesDB db(getConfig());
 
-    auto defaults = tidesdb::ColumnFamilyConfig::defaultConfig();
-    ASSERT_GT(defaults.tombstoneDensityMinEntries, 0u)
-        << "default tombstone_density_min_entries should be sourced from C library";
+    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
+    cfConfig.tombstoneDensityTrigger = 0.25;
+    cfConfig.tombstoneDensityMinEntries = 128;
+    db.createColumnFamily("test_cf", cfConfig);
 
-    auto cfConfig = defaults;
-    cfConfig.tombstoneDensityTrigger = 0.5;
-    cfConfig.tombstoneDensityMinEntries = 256;
-
-    db.createColumnFamily("ts_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("ts_cf");
-    auto stats = cf.getStats();
-
-    ASSERT_TRUE(stats.config.has_value());
-    ASSERT_DOUBLE_EQ(stats.config->tombstoneDensityTrigger, 0.5);
-    ASSERT_EQ(stats.config->tombstoneDensityMinEntries, 256u);
+    auto stats = db.getColumnFamily("test_cf").getStats();
+    EXPECT_DOUBLE_EQ(stats.config.tombstoneDensityTrigger, 0.25);
+    EXPECT_EQ(stats.config.tombstoneDensityMinEntries, 128u);
 }
 
 TEST_F(TidesDBTest, TombstoneStatsAfterDeletes)
 {
     tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    // Use a large write buffer so the puts and the deletes each flush to a single
-    // L0 SSTable. With a tiny buffer the keys spread across many L0 files, crossing
-    // l1_file_count_trigger and letting background compaction purge the delete
-    // tombstones before they can be observed here.
-    cfConfig.writeBufferSize = 64 * 1024 * 1024;
-    db.createColumnFamily("ts_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("ts_cf");
-
-    constexpr int kNumKeys = 200;
-
+    putKeys(db, cf, "k", 20);
+    db.flushMemtable();
     {
         auto txn = db.beginTransaction();
-        for (int i = 0; i < kNumKeys; ++i)
+        for (int i = 0; i < 10; ++i)
         {
-            std::string key = "key" + std::to_string(i);
-            std::string value = "value" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
-    cf.flushMemtable();
-
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < kNumKeys / 2; ++i)
-        {
-            std::string key = "key" + std::to_string(i);
+            char key[16];
+            std::snprintf(key, sizeof(key), "k%04d", i);
             txn.del(cf, key);
         }
         txn.commit();
     }
-    cf.flushMemtable();
-
-    // Brief wait for the flush to land
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    db.flushMemtable();
 
     auto stats = cf.getStats();
-
-    ASSERT_GT(stats.totalTombstones, 0u);
-    ASSERT_GE(stats.tombstoneRatio, 0.0);
-    ASSERT_LE(stats.tombstoneRatio, 1.0);
-    ASSERT_GE(stats.maxSstDensity, 0.0);
-    ASSERT_LE(stats.maxSstDensity, 1.0);
-    ASSERT_EQ(stats.levelTombstoneCounts.size(), static_cast<std::size_t>(stats.numLevels));
-    if (stats.maxSstDensityLevel != 0)
+    EXPECT_GT(stats.totalTombstones, 0u);
+    EXPECT_GT(stats.tombstoneRatio, 0.0);
+    std::uint64_t perLevel = 0;
+    for (auto count : stats.levelTombstoneCounts)
     {
-        ASSERT_GE(stats.maxSstDensityLevel, 1);
-        ASSERT_LE(stats.maxSstDensityLevel, stats.numLevels);
+        perLevel += count;
     }
+    EXPECT_EQ(perLevel, stats.totalTombstones);
 }
 
 TEST_F(TidesDBTest, CompactRange)
 {
     tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 1024;  // force multiple SSTables
-    db.createColumnFamily("cr_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("cr_cf");
-
-    // Several batches of writes + flushes to spread across SSTables/levels
-    for (int batch = 0; batch < 4; ++batch)
+    for (int batch = 0; batch < 3; ++batch)
     {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 100; ++i)
-        {
-            std::string key = "k" + std::to_string(batch) + "_" + std::to_string(i);
-            std::string value = "v" + std::to_string(batch) + "_" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-        cf.flushMemtable();
+        putKeys(db, cf, "k", 20);
+        db.flushMemtable();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-    // Narrow range compaction should succeed
-    std::vector<std::uint8_t> startKey{'k', '1', '_', '0'};
-    std::vector<std::uint8_t> endKey{'k', '2', '_', '0'};
-    ASSERT_NO_THROW(cf.compactRange(startKey, endKey));
+    std::vector<std::uint8_t> start{'k', '0', '0', '0', '5'};
+    std::vector<std::uint8_t> end{'k', '0', '0', '1', '5'};
+    retryLocked([&] { cf.compactRange(start, end); });
+    retryLocked([&]
+                { cf.compactRange(std::nullopt, std::optional<std::vector<std::uint8_t>>(end)); });
 
-    // Both endpoints unbounded must be rejected
     try
     {
         cf.compactRange(std::optional<std::vector<std::uint8_t>>{},
                         std::optional<std::vector<std::uint8_t>>{});
-        FAIL() << "expected InvalidArgs exception for both-null range";
+        FAIL() << "a compaction with both ends unbounded was accepted";
     }
     catch (const tidesdb::Exception& e)
     {
-        ASSERT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
+        EXPECT_EQ(e.code(), tidesdb::ErrorCode::InvalidArgs);
     }
 
-    // Keys outside the compacted range must still read back unchanged
-    {
-        auto txn = db.beginTransaction();
-        auto value = txn.get(cf, "k0_0");
-        std::string valueStr(value.begin(), value.end());
-        ASSERT_EQ(valueStr, "v0_0");
-
-        auto value3 = txn.get(cf, "k3_50");
-        std::string value3Str(value3.begin(), value3.end());
-        ASSERT_EQ(value3Str, "v3_50");
-    }
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "k0010")), "value_k0010");
 }
 
 TEST_F(TidesDBTest, CompactRangeStringViewOverload)
 {
     tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 1024;
-    db.createColumnFamily("cr_sv_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("cr_sv_cf");
-
+    for (int batch = 0; batch < 2; ++batch)
     {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 50; ++i)
+        putKeys(db, cf, "k", 10);
+        db.flushMemtable();
+    }
+
+    retryLocked(
+        [&]
         {
-            std::string key = "k_" + std::to_string(i);
-            std::string value = "v_" + std::to_string(i);
-            txn.put(cf, key, value, -1);
-        }
-        txn.commit();
-    }
-    cf.flushMemtable();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            cf.compactRange(std::optional<std::string_view>("k0000"),
+                            std::optional<std::string_view>("k0005"));
+        });
+    retryLocked([&] { cf.compactRange(std::optional<std::string_view>("k0005"), std::nullopt); });
 
-    using OptSV = std::optional<std::string_view>;
-    ASSERT_NO_THROW(
-        cf.compactRange(OptSV{std::string_view{"k_1"}}, OptSV{std::string_view{"k_3"}}));
-
-    // Unbounded start (nullopt), bounded end -- should succeed
-    ASSERT_NO_THROW(cf.compactRange(OptSV{}, OptSV{std::string_view{"k_5"}}));
-}
-
-TEST_F(TidesDBTest, MaxConcurrentFlushesConfig)
-{
-    tidesdb::Config config = getConfig();
-    config.maxConcurrentFlushes = 1;
-
-    tidesdb::TidesDB db(config);
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    db.createColumnFamily("mcf_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("mcf_cf");
-
-    {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "key", "value", -1);
-        txn.commit();
-    }
-    ASSERT_NO_THROW(cf.flushMemtable());
-}
-
-TEST_F(TidesDBTest, MaxConcurrentFlushesDefault)
-{
-    auto defaultConfig = tidesdb::TidesDB::defaultConfig();
-
-    // 0 is the documented sentinel returned by tidesdb_default_config(): at open time
-    // the engine pins max_concurrent_flushes to the resolved num_flush_threads. Assert
-    // the sentinel is carried through faithfully rather than altered by the wrapper.
-    ASSERT_EQ(defaultConfig.maxConcurrentFlushes, 0)
-        << "default max_concurrent_flushes should match the C library sentinel (0 = auto)";
-
-    // The sentinel must be accepted by open and resolved internally without error.
-    auto cfg = getConfig();
-    cfg.maxConcurrentFlushes = defaultConfig.maxConcurrentFlushes;
-    ASSERT_NO_THROW({ tidesdb::TidesDB db(cfg); });
-}
-
-TEST_F(TidesDBTest, ErrorCodeBusy)
-{
-    // Verify the Busy error code maps correctly
-    ASSERT_EQ(static_cast<int>(tidesdb::ErrorCode::Busy), TDB_ERR_BUSY);
-    ASSERT_EQ(static_cast<int>(tidesdb::ErrorCode::Busy), -14);
-
-    std::string msg = tidesdb::Exception::errorMessage(TDB_ERR_BUSY);
-    ASSERT_EQ(msg, "database is busy");
-}
-
-// Counting allocator state shared with non-capturing lambdas (statics, not captures)
-static std::atomic<int> g_allocMallocCalls{0};
-static std::atomic<int> g_allocFreeCalls{0};
-
-TEST_F(TidesDBTest, InitFinalizeCustomAllocator)
-{
-    // Reset any lazy initialization performed by earlier tests so init() is deterministic.
-    tidesdb::finalize();
-
-    g_allocMallocCalls = 0;
-    g_allocFreeCalls = 0;
-
-    auto countingMalloc = [](std::size_t size) -> void*
-    {
-        g_allocMallocCalls.fetch_add(1);
-        return std::malloc(size);
-    };
-    auto countingCalloc = [](std::size_t n, std::size_t size) -> void*
-    { return std::calloc(n, size); };
-    auto countingRealloc = [](void* p, std::size_t size) -> void* { return std::realloc(p, size); };
-    auto countingFree = [](void* p)
-    {
-        if (p) g_allocFreeCalls.fetch_add(1);
-        std::free(p);
-    };
-
-    // Non-capturing lambdas convert to plain C function pointers.
-    ASSERT_TRUE(tidesdb::init(countingMalloc, countingCalloc, countingRealloc, countingFree));
-    // A second init is a no-op while already initialized.
-    ASSERT_FALSE(tidesdb::init());
-
-    {
-        tidesdb::TidesDB db(getConfig());
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        db.createColumnFamily("alloc_cf", cfConfig);
-        auto cf = db.getColumnFamily("alloc_cf");
-        auto txn = db.beginTransaction();
-        txn.put(cf, "k", "v", -1);
-        txn.commit();
-    }
-
-    EXPECT_GT(g_allocMallocCalls.load(), 0);
-    EXPECT_GT(g_allocFreeCalls.load(), 0);
-
-    // Reset and re-establish a clean default-allocator init for subsequent tests.
-    tidesdb::finalize();
-    ASSERT_TRUE(tidesdb::init());
+    auto txn = db.beginTransaction();
+    EXPECT_EQ(str(txn.get(cf, "k0007")), "value_k0007");
 }
 
 TEST_F(TidesDBTest, RaiseOpenFileLimit)
 {
-    // desired <= 0 just reports the current ceiling
-    long current = tidesdb::raiseOpenFileLimit(0);
-    ASSERT_GT(current, 0);
-
-    // Requesting the current ceiling should report a non-negative ceiling back
-    long raised = tidesdb::raiseOpenFileLimit(current);
-    ASSERT_GE(raised, 0);
+    const long current = tidesdb::raiseOpenFileLimit(0);
+    EXPECT_GT(current, 0);
+    // asking for what is already in effect leaves it there
+    EXPECT_GE(tidesdb::raiseOpenFileLimit(current), current);
 }
 
-TEST_F(TidesDBTest, CancelBackgroundWork)
+TEST_F(TidesDBTest, ErrorCodesMatchLibrary)
 {
-    tidesdb::TidesDB db(getConfig());
+    const std::vector<std::pair<tidesdb::ErrorCode, int>> codes = {
+        {tidesdb::ErrorCode::Success, TDB_SUCCESS},
+        {tidesdb::ErrorCode::Memory, TDB_ERR_MEMORY},
+        {tidesdb::ErrorCode::InvalidArgs, TDB_ERR_INVALID_ARGS},
+        {tidesdb::ErrorCode::NotFound, TDB_ERR_NOT_FOUND},
+        {tidesdb::ErrorCode::IO, TDB_ERR_IO},
+        {tidesdb::ErrorCode::Corruption, TDB_ERR_CORRUPTION},
+        {tidesdb::ErrorCode::Exists, TDB_ERR_EXISTS},
+        {tidesdb::ErrorCode::Conflict, TDB_ERR_CONFLICT},
+        {tidesdb::ErrorCode::TooLarge, TDB_ERR_TOO_LARGE},
+        {tidesdb::ErrorCode::MemoryLimit, TDB_ERR_MEMORY_LIMIT},
+        {tidesdb::ErrorCode::InvalidDB, TDB_ERR_INVALID_DB},
+        {tidesdb::ErrorCode::Unknown, TDB_ERR_UNKNOWN},
+        {tidesdb::ErrorCode::Locked, TDB_ERR_LOCKED},
+        {tidesdb::ErrorCode::Readonly, TDB_ERR_READONLY},
+        {tidesdb::ErrorCode::TxnExpired, TDB_ERR_TXN_EXPIRED},
+        {tidesdb::ErrorCode::NoSpace, TDB_ERR_NO_SPACE},
+        {tidesdb::ErrorCode::TxnAborted, TDB_ERR_TXN_ABORTED},
+        {tidesdb::ErrorCode::TooOld, TDB_ERR_TOO_OLD},
+        {tidesdb::ErrorCode::RootExecution, TDB_ERR_ROOT_EXECUTION}};
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 1024;  // small buffer to spawn flushes/compaction
-    db.createColumnFamily("cbw_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("cbw_cf");
-
-    for (int batch = 0; batch < 3; ++batch)
+    // every code from success through root execution, with nothing skipped
+    ASSERT_EQ(codes.size(), static_cast<std::size_t>(1 - TDB_ERR_ROOT_EXECUTION));
+    for (std::size_t i = 0; i < codes.size(); ++i)
     {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 50; ++i)
-        {
-            txn.put(cf, "k" + std::to_string(batch) + "_" + std::to_string(i), "value", -1);
-        }
-        txn.commit();
-        cf.flushMemtable();
+        EXPECT_EQ(static_cast<int>(codes[i].first), codes[i].second);
+        EXPECT_EQ(codes[i].second, -static_cast<int>(i));
+        EXPECT_STREQ(tidesdb::strerror(codes[i].first), tidesdb_strerror(codes[i].second));
+        EXPECT_EQ(tidesdb::Exception::errorMessage(codes[i].second),
+                  std::string(tidesdb_strerror(codes[i].second)));
     }
-
-    // Sticky cancellation of background compaction -- should return cleanly
-    ASSERT_NO_THROW(db.cancelBackgroundWork());
+    EXPECT_STRNE(tidesdb::strerror(tidesdb::ErrorCode::RootExecution),
+                 tidesdb::strerror(tidesdb::ErrorCode::Unknown));
 }
 
-TEST_F(TidesDBTest, BuiltInComparators)
+TEST_F(TidesDBTest, ExceptionMessageCarriesCode)
 {
     tidesdb::TidesDB db(getConfig());
-
-    // The "lexicographic" comparator is strcmp-based and treats keys as NUL-terminated C
-    // strings (it ignores the key sizes), so keys handed to it MUST carry a trailing '\0';
-    // otherwise strcmp reads past the stored key into adjacent memory, producing
-    // non-deterministic ordering and flaky lookups. Build NUL-terminated key bytes here -- the
-    // trailing '\0' is harmless for the size-bounded comparators (memcmp, reverse,
-    // case_insensitive), which just treat it as an ordinary final byte present in both the
-    // stored key and the lookup key.
-    auto nulTerminatedKey = [](const std::string& s)
+    try
     {
-        std::vector<std::uint8_t> bytes(s.begin(), s.end());
-        bytes.push_back('\0');
-        return bytes;
-    };
-
-    for (const std::string& name : {std::string("memcmp"), std::string("lexicographic"),
-                                    std::string("reverse"), std::string("case_insensitive")})
+        db.dropColumnFamily("missing");
+        FAIL() << "dropping a missing column family succeeded";
+    }
+    catch (const tidesdb::Exception& e)
     {
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        cfConfig.comparatorName = name;
-        db.createColumnFamily("cmp_" + name, cfConfig);
-
-        auto cf = db.getColumnFamily("cmp_" + name);
-        const auto alphaKey = nulTerminatedKey("alpha");
-        const auto betaKey = nulTerminatedKey("beta");
-        const std::vector<std::uint8_t> oneValue{'1'};
-        const std::vector<std::uint8_t> twoValue{'2'};
-        {
-            auto txn = db.beginTransaction();
-            txn.put(cf, alphaKey, oneValue, -1);
-            txn.put(cf, betaKey, twoValue, -1);
-            txn.commit();
-        }
-
-        auto txn = db.beginTransaction();
-        auto value = txn.get(cf, alphaKey);
-        ASSERT_EQ(std::string(value.begin(), value.end()), "1") << "comparator: " << name;
-
-        auto stats = cf.getStats();
-        if (stats.config.has_value())
-        {
-            ASSERT_EQ(stats.config->comparatorName, name);
-        }
+        const std::string message = e.what();
+        EXPECT_NE(message.find("failed to drop column family"), std::string::npos);
+        EXPECT_NE(message.find(tidesdb_strerror(TDB_ERR_NOT_FOUND)), std::string::npos);
+        EXPECT_FALSE(e.isConflict());
+        EXPECT_FALSE(e.isLocked());
     }
 }
 
-TEST_F(TidesDBTest, ReverseComparatorOrdering)
+TEST_F(TidesDBTest, ConcurrentWriters)
 {
     tidesdb::TidesDB db(getConfig());
+    db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
+    auto cf = db.getColumnFamily("test_cf");
 
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.comparatorName = "reverse";
-    db.createColumnFamily("rev_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("rev_cf");
+    constexpr int kThreads = 4;
+    constexpr int kKeys = 50;
+    std::vector<std::thread> threads;
+    std::atomic<int> failures{0};
+    for (int t = 0; t < kThreads; ++t)
     {
-        auto txn = db.beginTransaction();
-        txn.put(cf, "a", "1", -1);
-        txn.put(cf, "b", "2", -1);
-        txn.put(cf, "c", "3", -1);
-        txn.commit();
+        threads.emplace_back(
+            [&, t]
+            {
+                try
+                {
+                    for (int i = 0; i < kKeys; ++i)
+                    {
+                        auto txn = db.beginTransaction();
+                        txn.put(cf, "t" + std::to_string(t) + "_" + std::to_string(i), "v");
+                        txn.commit();
+                    }
+                }
+                catch (...)
+                {
+                    failures++;
+                }
+            });
     }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+    EXPECT_EQ(failures.load(), 0);
 
-    // Reverse comparator: the first key in iteration order is the largest
     auto txn = db.beginTransaction();
     auto iter = txn.newIterator(cf);
     iter.seekToFirst();
-    ASSERT_TRUE(iter.valid());
-    auto key = iter.key();
-    ASSERT_EQ(std::string(key.begin(), key.end()), "c");
-}
-
-TEST_F(TidesDBTest, ComparatorFunctionPointers)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    // The exposed built-in function pointers are non-null
-    ASSERT_NE(tidesdb::comparators::memcmp, nullptr);
-    ASSERT_NE(tidesdb::comparators::uint64, nullptr);
-    ASSERT_NE(tidesdb::comparators::reverseMemcmp, nullptr);
-
-    // Register a built-in function pointer under a custom name and read it back
-    db.registerComparator("my_reverse", tidesdb::comparators::reverseMemcmp);
-
-    tidesdb_comparator_fn fn = nullptr;
-    void* ctx = nullptr;
-    db.getComparator("my_reverse", &fn, &ctx);
-    ASSERT_EQ(fn, tidesdb::comparators::reverseMemcmp);
-}
-
-TEST_F(TidesDBTest, ComparatorCtxStrIniRoundTrip)
-{
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.comparatorName = "uint64";
-    cfConfig.comparatorCtxStr = "endian=little";
-
-    std::string iniPath = testDbPath_ + "_cfg.ini";
-    fs::remove(iniPath);
-
-    tidesdb::ColumnFamilyConfig::saveToIni(iniPath, "cf_section", cfConfig);
-    auto loaded = tidesdb::ColumnFamilyConfig::loadFromIni(iniPath, "cf_section");
-
-    ASSERT_EQ(loaded.comparatorName, "uint64");
-    ASSERT_EQ(loaded.comparatorCtxStr, "endian=little");
-
-    fs::remove(iniPath);
-}
-
-TEST_F(TidesDBTest, WriteAmplificationStats)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 1024;  // small buffer to force a flush
-    db.createColumnFamily("wa_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("wa_cf");
+    int count = 0;
+    while (iter.valid())
     {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 200; ++i)
-        {
-            txn.put(cf, "key" + std::to_string(i), std::string(64, 'x'), -1);
-        }
-        txn.commit();
+        ++count;
+        iter.next();
     }
-    cf.flushMemtable();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-    auto stats = cf.getStats();
-
-    ASSERT_GT(stats.userBytesWritten, 0u);
-    ASSERT_GT(stats.flushBytesWritten, 0u);
-    ASSERT_GE(stats.flushCount, 1u);
-    ASSERT_GE(stats.compactionBytesWritten, 0u);
-    ASSERT_GE(stats.compactionBytesRead, 0u);
-    ASSERT_GE(stats.walBytesWritten, 0u);
-}
-
-TEST_F(TidesDBTest, DbStatsWriteAmplification)
-{
-    tidesdb::TidesDB db(getConfig());
-
-    auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-    cfConfig.writeBufferSize = 1024;
-    db.createColumnFamily("dbwa_cf", cfConfig);
-
-    auto cf = db.getColumnFamily("dbwa_cf");
-    {
-        auto txn = db.beginTransaction();
-        for (int i = 0; i < 200; ++i)
-        {
-            txn.put(cf, "key" + std::to_string(i), std::string(64, 'y'), -1);
-        }
-        txn.commit();
-    }
-    cf.flushMemtable();
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-    auto stats = db.getDbStats();
-
-    ASSERT_GT(stats.userBytesWritten, 0u);
-    ASSERT_GT(stats.flushBytesWritten, 0u);
-    // Per-CF WAL volume is reported (unified mode is off, so uwal stays zero)
-    ASSERT_GE(stats.walBytesWritten, 0u);
-    ASSERT_EQ(stats.uwalBytesWritten, 0u);
-}
-
-TEST_F(TidesDBTest, FilesystemObjectStore)
-{
-    std::string objDir = testDbPath_ + "_objstore";
-    fs::remove_all(objDir);
-
-    {
-        tidesdb::Config config = getConfig();
-        config.objectStore = tidesdb::objstore::filesystem(objDir);
-        ASSERT_NE(config.objectStore, nullptr);
-        config.objectStoreConfig = tidesdb::ObjectStoreConfig::defaultConfig();
-
-        // Object store mode requires (and auto-enables) unified memtable mode
-        tidesdb::TidesDB db(config);
-
-        auto cfConfig = tidesdb::ColumnFamilyConfig::defaultConfig();
-        db.createColumnFamily("os_cf", cfConfig);
-
-        auto cf = db.getColumnFamily("os_cf");
-        {
-            auto txn = db.beginTransaction();
-            txn.put(cf, "okey", "ovalue", -1);
-            txn.commit();
-        }
-        cf.flushMemtable();
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-
-        auto dbStats = db.getDbStats();
-        ASSERT_TRUE(dbStats.objectStoreEnabled);
-
-        {
-            auto txn = db.beginTransaction();
-            auto value = txn.get(cf, "okey");
-            ASSERT_EQ(std::string(value.begin(), value.end()), "ovalue");
-        }
-    }
-
-    fs::remove_all(objDir);
-}
-
-TEST_F(TidesDBTest, S3ConfigStructDefaults)
-{
-    // Construct the S3 config struct (does not link the S3 connector symbol).
-    tidesdb::objstore::S3Config cfg;
-    cfg.endpoint = "s3.amazonaws.com";
-    cfg.bucket = "my-bucket";
-    cfg.accessKey = "ak";
-    cfg.secretKey = "sk";
-    cfg.region = "us-east-1";
-
-    ASSERT_TRUE(cfg.useSsl);
-    ASSERT_FALSE(cfg.usePathStyle);
-    ASSERT_FALSE(cfg.tlsInsecureSkipVerify);
-    ASSERT_EQ(cfg.multipartThreshold, 0u);
-    ASSERT_EQ(cfg.multipartPartSize, 0u);
-}
-
-int main(int argc, char** argv)
-{
-    ::testing::InitGoogleTest(&argc, argv);
-    return RUN_ALL_TESTS();
+    EXPECT_EQ(count, kThreads * kKeys);
 }

@@ -16,6 +16,12 @@ else()
     add_compile_options(-Wall -Wextra -Wpedantic -fpermissive)
 endif()
 
+option(TIDESDB_CPP_WITH_SANITIZER "Build with address and undefined behaviour sanitizers" OFF)
+if(TIDESDB_CPP_WITH_SANITIZER AND NOT MSVC)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 # Point CMAKE_PREFIX_PATH (or TIDESDB_INCLUDE_DIR and TIDESDB_LIBRARY) at a TidesDB 10
 # install; its prefix is searched before the system directories.
 find_path(TIDESDB_INCLUDE_DIR NAMES tidesdb/db.h)
