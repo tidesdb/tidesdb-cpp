@@ -1073,7 +1073,7 @@ TEST_F(TidesDBTest, RangeIterator)
     db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
     putKeys(db, cf, "k", 100);
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
     putKeys(db, cf, "m", 10);
 
     auto txn = db.beginTransaction();
@@ -1140,7 +1140,7 @@ TEST_F(TidesDBTest, GetStats)
     EXPECT_EQ(stats.unflushedKeyCount, 50u);
     EXPECT_GT(stats.userBytesWritten, 0u);
 
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
     auto flushed = cf.getStats();
     EXPECT_EQ(flushed.totalKeys + flushed.unflushedKeyCount, 50u);
 }
@@ -1160,7 +1160,7 @@ TEST_F(TidesDBTest, EstimateCardinality)
     db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
     putKeys(db, cf, "k", 200);
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     EXPECT_GT(cf.estimateCardinality(), 0u);
 }
@@ -1177,7 +1177,7 @@ TEST_F(TidesDBTest, RangeStats)
     EXPECT_EQ(stats.estimatedKeys, 50u);
     EXPECT_TRUE(stats.keysExact);
 
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
     auto flushed = cf.rangeStats(std::vector<std::uint8_t>{'k'}, std::vector<std::uint8_t>{'l'});
     EXPECT_GE(flushed.sstablesOverlapping, 1u);
     EXPECT_GT(flushed.estimatedKeys, 0u);
@@ -1192,7 +1192,7 @@ TEST_F(TidesDBTest, StallAndIoStats)
     db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
     putKeys(db, cf, "k", 100);
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     auto stall = db.getStallStats();
     EXPECT_EQ(stall.reasons.size(), static_cast<std::size_t>(TDB_STALL_COUNT));
@@ -1232,7 +1232,7 @@ TEST_F(TidesDBTest, EncodingStats)
         }
         txn.commit();
     }
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     auto klog = db.getKlogEncodingStats();
     ASSERT_FALSE(klog.empty());
@@ -1267,7 +1267,7 @@ TEST_F(TidesDBTest, Compaction)
     for (int batch = 0; batch < 3; ++batch)
     {
         putKeys(db, cf, "batch" + std::to_string(batch) + "_", 20);
-        db.flushMemtable();
+        retryLocked([&] { db.flushMemtable(); });
     }
 
     retryLocked([&] { cf.compact(); });
@@ -1286,7 +1286,7 @@ TEST_F(TidesDBTest, FlushMemtable)
     auto cf = db.getColumnFamily("test_cf");
     putKeys(db, cf, "key", 10);
 
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     auto stats = cf.getStats();
     EXPECT_EQ(stats.unflushedKeyCount, 0u);
@@ -1372,7 +1372,7 @@ TEST_F(TidesDBTest, CompressionAlgorithms)
         }
     }
 
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
     for (const auto& [name, algorithm] : algorithms)
     {
         if (!tidesdb::compressionAvailable(algorithm))
@@ -1670,7 +1670,7 @@ TEST_F(TidesDBTest, DatabaseConfigFields)
         txn.put(cf, "large", std::string(1024, 'L'));
         txn.commit();
     }
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     auto txn = db.beginTransaction();
     EXPECT_EQ(str(txn.get(cf, "large")), std::string(1024, 'L'));
@@ -1695,7 +1695,7 @@ TEST_F(TidesDBTest, KeepValuesInline)
         txn.put(cf, "large", std::string(1024, 'L'));
         txn.commit();
     }
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     EXPECT_EQ(db.getDbStats().vlogValueCount, 0u);
     auto txn = db.beginTransaction();
@@ -1848,7 +1848,7 @@ TEST_F(TidesDBTest, SnapshotReadsPointInTime)
         txn.put(cf, "later", "x");
         txn.commit();
     }
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     {
         auto txn = db.beginTransactionAtSnapshot(snapshot);
@@ -2117,7 +2117,7 @@ TEST_F(TidesDBTest, GetDbStats)
     EXPECT_GT(stats.walBytesWritten, 0u);
     EXPECT_EQ(stats.txnConflicts, 0u);
 
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
     auto flushed = db.getDbStats();
     EXPECT_GT(flushed.totalSstableCount, 0);
     EXPECT_GT(flushed.flushCount, 0u);
@@ -2158,7 +2158,7 @@ TEST_F(TidesDBTest, WriteAmplificationStats)
     db.createColumnFamily("test_cf", tidesdb::ColumnFamilyConfig::defaultConfig());
     auto cf = db.getColumnFamily("test_cf");
     putKeys(db, cf, "key", 100);
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     auto stats = cf.getStats();
     EXPECT_GT(stats.userBytesWritten, 0u);
@@ -2467,7 +2467,7 @@ TEST_F(TidesDBTest, TombstoneStatsAfterDeletes)
     auto cf = db.getColumnFamily("test_cf");
 
     putKeys(db, cf, "k", 20);
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
     {
         auto txn = db.beginTransaction();
         for (int i = 0; i < 10; ++i)
@@ -2478,7 +2478,7 @@ TEST_F(TidesDBTest, TombstoneStatsAfterDeletes)
         }
         txn.commit();
     }
-    db.flushMemtable();
+    retryLocked([&] { db.flushMemtable(); });
 
     auto stats = cf.getStats();
     EXPECT_GT(stats.totalTombstones, 0u);
@@ -2500,7 +2500,7 @@ TEST_F(TidesDBTest, CompactRange)
     for (int batch = 0; batch < 3; ++batch)
     {
         putKeys(db, cf, "k", 20);
-        db.flushMemtable();
+        retryLocked([&] { db.flushMemtable(); });
     }
 
     std::vector<std::uint8_t> start{'k', '0', '0', '0', '5'};
@@ -2533,7 +2533,7 @@ TEST_F(TidesDBTest, CompactRangeStringViewOverload)
     for (int batch = 0; batch < 2; ++batch)
     {
         putKeys(db, cf, "k", 10);
-        db.flushMemtable();
+        retryLocked([&] { db.flushMemtable(); });
     }
 
     retryLocked(
