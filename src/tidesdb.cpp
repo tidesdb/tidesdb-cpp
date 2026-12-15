@@ -17,11 +17,25 @@
  */
 #include "tidesdb/tidesdb.hpp"
 
-#include <cstring>
+#include <algorithm>
+#include <mutex>
 #include <utility>
 
 namespace tidesdb
 {
+
+namespace detail
+{
+
+// Commit hooks installed through std::function are owned here so the engine's context
+// pointer stays valid; they are released only after the database closes.
+struct HookRegistry
+{
+    std::mutex mutex;
+    std::vector<std::unique_ptr<CommitHook>> hooks;
+};
+
+}  // namespace detail
 
 namespace
 {
@@ -36,20 +50,149 @@ void checkResult(int result, const std::string& context)
     }
 }
 
-}  // anonymous namespace
-
-bool init(tidesdb_malloc_fn mallocFn, tidesdb_calloc_fn callocFn, tidesdb_realloc_fn reallocFn,
-          tidesdb_free_fn freeFn)
+// The library reports an isolation value outside its enum as a memory error, and an enum class
+// still lets any integer through a cast, so the range is checked here first.
+void checkIsolation(IsolationLevel isolation, const std::string& context)
 {
-    // tidesdb_init returns 0 on success and -1 if TidesDB was already initialized.
-    // The -1 is not an error condition (it just means the allocators are unchanged),
-    // so we report it as a bool rather than throwing.
-    return tidesdb_init(mallocFn, callocFn, reallocFn, freeFn) == 0;
+    const int level = static_cast<int>(isolation);
+    if (level < static_cast<int>(IsolationLevel::ReadUncommitted) ||
+        level > static_cast<int>(IsolationLevel::Serializable))
+    {
+        checkResult(TDB_ERR_INVALID_ARGS, context);
+    }
 }
 
-void finalize()
+const uint8_t* bytes(std::string_view data)
 {
-    tidesdb_finalize();
+    return reinterpret_cast<const uint8_t*>(data.data());
+}
+
+// Copy a buffer the library allocated into a vector and free it.
+std::vector<std::uint8_t> takeBuffer(uint8_t* data, size_t size)
+{
+    std::vector<std::uint8_t> out;
+    if (data != nullptr)
+    {
+        out.assign(data, data + size);
+        tidesdb_free(data);
+    }
+    return out;
+}
+
+std::optional<std::time_t> ttlFromC(std::time_t ttl)
+{
+    if (ttl < 0)
+    {
+        return std::nullopt;
+    }
+    return ttl;
+}
+
+tidesdb_column_family_config_t toCConfig(const ColumnFamilyConfig& config)
+{
+    tidesdb_column_family_config_t cConfig = tidesdb_default_column_family_config();
+    cConfig.level_size_ratio = config.levelSizeRatio;
+    cConfig.min_levels = config.minLevels;
+    cConfig.dividing_level_offset = config.dividingLevelOffset;
+    cConfig.keep_values_inline = config.keepValuesInline ? 1 : 0;
+    cConfig.btree_klog_block_size = config.btreeKlogBlockSize;
+
+    std::size_t count = 0;
+    for (CompressionAlgorithm algorithm : config.encodingPipeline)
+    {
+        if (algorithm == CompressionAlgorithm::None)
+        {
+            continue;
+        }
+        if (count == TDB_ENCODING_PIPELINE_MAX)
+        {
+            throw Exception(ErrorCode::InvalidArgs, "encoding pipeline has more than " +
+                                                        std::to_string(TDB_ENCODING_PIPELINE_MAX) +
+                                                        " stages");
+        }
+        cConfig.encoding_pipeline[count++] = static_cast<uint8_t>(algorithm);
+    }
+    cConfig.encoding_count = static_cast<uint8_t>(count);
+
+    cConfig.enable_bloom_filter = config.enableBloomFilter ? 1 : 0;
+    cConfig.bloom_fpr = config.bloomFPR;
+    cConfig.default_isolation_level =
+        static_cast<tidesdb_isolation_level_t>(config.defaultIsolationLevel);
+    cConfig.l1_file_count_trigger = config.l1FileCountTrigger;
+    cConfig.tombstone_density_trigger = config.tombstoneDensityTrigger;
+    cConfig.tombstone_density_min_entries = config.tombstoneDensityMinEntries;
+    cConfig.commit_hook_fn = config.commitHookFn;
+    cConfig.commit_hook_ctx = config.commitHookCtx;
+    return cConfig;
+}
+
+ColumnFamilyConfig fromCConfig(const tidesdb_column_family_config_t& cConfig)
+{
+    ColumnFamilyConfig config;
+    config.levelSizeRatio = cConfig.level_size_ratio;
+    config.minLevels = cConfig.min_levels;
+    config.dividingLevelOffset = cConfig.dividing_level_offset;
+    config.keepValuesInline = cConfig.keep_values_inline != 0;
+    config.btreeKlogBlockSize = cConfig.btree_klog_block_size;
+    const std::size_t count =
+        std::min<std::size_t>(cConfig.encoding_count, TDB_ENCODING_PIPELINE_MAX);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        config.encodingPipeline.push_back(
+            static_cast<CompressionAlgorithm>(cConfig.encoding_pipeline[i]));
+    }
+    config.enableBloomFilter = cConfig.enable_bloom_filter != 0;
+    config.bloomFPR = cConfig.bloom_fpr;
+    config.defaultIsolationLevel = static_cast<IsolationLevel>(cConfig.default_isolation_level);
+    config.l1FileCountTrigger = cConfig.l1_file_count_trigger;
+    config.tombstoneDensityTrigger = cConfig.tombstone_density_trigger;
+    config.tombstoneDensityMinEntries = cConfig.tombstone_density_min_entries;
+    config.commitHookFn = cConfig.commit_hook_fn;
+    config.commitHookCtx = cConfig.commit_hook_ctx;
+    return config;
+}
+
+int commitHookTrampoline(const tidesdb_commit_op_t* ops, int numOps, uint64_t commitSeq, void* ctx)
+{
+    auto* hook = static_cast<CommitHook*>(ctx);
+    try
+    {
+        std::vector<CommitOp> batch;
+        batch.reserve(numOps > 0 ? static_cast<std::size_t>(numOps) : 0);
+        for (int i = 0; i < numOps; ++i)
+        {
+            CommitOp op;
+            op.key = std::string_view(reinterpret_cast<const char*>(ops[i].key), ops[i].key_size);
+            op.isDelete = ops[i].is_delete != 0;
+            if (ops[i].value != nullptr)
+            {
+                const std::string_view bytes(reinterpret_cast<const char*>(ops[i].value),
+                                             ops[i].value_size);
+                // a range delete carries its exclusive upper bound where a put carries its value
+                (op.isDelete ? op.rangeEnd : op.value) = bytes;
+            }
+            op.ttl = ops[i].ttl;
+            batch.push_back(op);
+        }
+        return (*hook)(batch, commitSeq);
+    }
+    catch (...)
+    {
+        return -1;
+    }
+}
+
+}  // anonymous namespace
+
+const char* strerror(ErrorCode code) noexcept
+{
+    return tidesdb_strerror(static_cast<int>(code));
+}
+
+bool compressionAvailable(CompressionAlgorithm algorithm) noexcept
+{
+    return tidesdb_compression_available(static_cast<tidesdb_compression_algorithm_t>(algorithm)) !=
+           0;
 }
 
 long raiseOpenFileLimit(long desired)
@@ -57,263 +200,126 @@ long raiseOpenFileLimit(long desired)
     return tidesdb_raise_open_file_limit(desired);
 }
 
+void ColumnFamilyConfig::setCompression(CompressionAlgorithm algorithm)
+{
+    encodingPipeline.clear();
+    if (algorithm != CompressionAlgorithm::None)
+    {
+        encodingPipeline.push_back(algorithm);
+    }
+}
+
 ColumnFamilyConfig ColumnFamilyConfig::defaultConfig()
 {
-    tidesdb_column_family_config_t cConfig = tidesdb_default_column_family_config();
-
-    ColumnFamilyConfig config;
-    config.writeBufferSize = cConfig.write_buffer_size;
-    config.levelSizeRatio = cConfig.level_size_ratio;
-    config.minLevels = cConfig.min_levels;
-    config.dividingLevelOffset = cConfig.dividing_level_offset;
-    config.klogValueThreshold = cConfig.klog_value_threshold;
-    config.compressionAlgorithm =
-        static_cast<CompressionAlgorithm>(static_cast<int>(cConfig.compression_algorithm));
-    config.enableBloomFilter = cConfig.enable_bloom_filter != 0;
-    config.bloomFPR = cConfig.bloom_fpr;
-    config.enableBlockIndexes = cConfig.enable_block_indexes != 0;
-    config.indexSampleRatio = cConfig.index_sample_ratio;
-    config.blockIndexPrefixLen = cConfig.block_index_prefix_len;
-    config.syncMode = static_cast<SyncMode>(cConfig.sync_mode);
-    config.syncIntervalUs = cConfig.sync_interval_us;
-    config.comparatorName = cConfig.comparator_name;
-    config.comparatorCtxStr = cConfig.comparator_ctx_str;
-    config.skipListMaxLevel = cConfig.skip_list_max_level;
-    config.skipListProbability = cConfig.skip_list_probability;
-    config.defaultIsolationLevel = static_cast<IsolationLevel>(cConfig.default_isolation_level);
-    config.minDiskSpace = cConfig.min_disk_space;
-    config.l1FileCountTrigger = cConfig.l1_file_count_trigger;
-    config.l0QueueStallThreshold = cConfig.l0_queue_stall_threshold;
-    config.tombstoneDensityTrigger = cConfig.tombstone_density_trigger;
-    config.tombstoneDensityMinEntries = cConfig.tombstone_density_min_entries;
-    config.useBtree = cConfig.use_btree != 0;
-    config.objectLazyCompaction = cConfig.object_lazy_compaction;
-    config.objectPrefetchCompaction = cConfig.object_prefetch_compaction;
-
-    return config;
+    return fromCConfig(tidesdb_default_column_family_config());
 }
 
-ColumnFamilyConfig ColumnFamilyConfig::loadFromIni(const std::string& iniFile,
-                                                   const std::string& sectionName)
+const char* stallReasonName(StallReason reason) noexcept
 {
-    tidesdb_column_family_config_t cConfig;
-    int result = tidesdb_cf_config_load_from_ini(iniFile.c_str(), sectionName.c_str(), &cConfig);
-    checkResult(result, "failed to load config from INI");
-
-    ColumnFamilyConfig config;
-    config.writeBufferSize = cConfig.write_buffer_size;
-    config.levelSizeRatio = cConfig.level_size_ratio;
-    config.minLevels = cConfig.min_levels;
-    config.dividingLevelOffset = cConfig.dividing_level_offset;
-    config.klogValueThreshold = cConfig.klog_value_threshold;
-    config.compressionAlgorithm =
-        static_cast<CompressionAlgorithm>(static_cast<int>(cConfig.compression_algorithm));
-    config.enableBloomFilter = cConfig.enable_bloom_filter != 0;
-    config.bloomFPR = cConfig.bloom_fpr;
-    config.enableBlockIndexes = cConfig.enable_block_indexes != 0;
-    config.indexSampleRatio = cConfig.index_sample_ratio;
-    config.blockIndexPrefixLen = cConfig.block_index_prefix_len;
-    config.syncMode = static_cast<SyncMode>(cConfig.sync_mode);
-    config.syncIntervalUs = cConfig.sync_interval_us;
-    config.comparatorName = cConfig.comparator_name;
-    config.comparatorCtxStr = cConfig.comparator_ctx_str;
-    config.skipListMaxLevel = cConfig.skip_list_max_level;
-    config.skipListProbability = cConfig.skip_list_probability;
-    config.defaultIsolationLevel = static_cast<IsolationLevel>(cConfig.default_isolation_level);
-    config.minDiskSpace = cConfig.min_disk_space;
-    config.l1FileCountTrigger = cConfig.l1_file_count_trigger;
-    config.l0QueueStallThreshold = cConfig.l0_queue_stall_threshold;
-    config.tombstoneDensityTrigger = cConfig.tombstone_density_trigger;
-    config.tombstoneDensityMinEntries = cConfig.tombstone_density_min_entries;
-    config.useBtree = cConfig.use_btree != 0;
-    config.objectLazyCompaction = cConfig.object_lazy_compaction;
-    config.objectPrefetchCompaction = cConfig.object_prefetch_compaction;
-
-    return config;
+    return tidesdb_stall_reason_name(static_cast<tidesdb_stall_reason_t>(reason));
 }
 
-void ColumnFamilyConfig::saveToIni(const std::string& iniFile, const std::string& sectionName,
-                                   const ColumnFamilyConfig& config)
+const char* ioClassName(IoClass cls) noexcept
 {
-    tidesdb_column_family_config_t cConfig;
-    cConfig.write_buffer_size = config.writeBufferSize;
-    cConfig.level_size_ratio = config.levelSizeRatio;
-    cConfig.min_levels = config.minLevels;
-    cConfig.dividing_level_offset = config.dividingLevelOffset;
-    cConfig.klog_value_threshold = config.klogValueThreshold;
-    cConfig.compression_algorithm =
-        static_cast<::compression_algorithm>(config.compressionAlgorithm);
-    cConfig.enable_bloom_filter = config.enableBloomFilter ? 1 : 0;
-    cConfig.bloom_fpr = config.bloomFPR;
-    cConfig.enable_block_indexes = config.enableBlockIndexes ? 1 : 0;
-    cConfig.index_sample_ratio = config.indexSampleRatio;
-    cConfig.block_index_prefix_len = config.blockIndexPrefixLen;
-    cConfig.sync_mode = static_cast<int>(config.syncMode);
-    cConfig.sync_interval_us = config.syncIntervalUs;
-    cConfig.skip_list_max_level = config.skipListMaxLevel;
-    cConfig.skip_list_probability = config.skipListProbability;
-    cConfig.default_isolation_level =
-        static_cast<tidesdb_isolation_level_t>(config.defaultIsolationLevel);
-    cConfig.min_disk_space = config.minDiskSpace;
-    cConfig.l1_file_count_trigger = config.l1FileCountTrigger;
-    cConfig.l0_queue_stall_threshold = config.l0QueueStallThreshold;
-    cConfig.tombstone_density_trigger = config.tombstoneDensityTrigger;
-    cConfig.tombstone_density_min_entries = config.tombstoneDensityMinEntries;
-    cConfig.use_btree = config.useBtree ? 1 : 0;
-    cConfig.object_target_file_size = 0; /* retired, reserved in C for ABI compatibility */
-    cConfig.object_lazy_compaction = config.objectLazyCompaction;
-    cConfig.object_prefetch_compaction = config.objectPrefetchCompaction;
-
-    std::memset(cConfig.comparator_name, 0, TDB_MAX_COMPARATOR_NAME);
-    if (!config.comparatorName.empty())
-    {
-        std::strncpy(cConfig.comparator_name, config.comparatorName.c_str(),
-                     TDB_MAX_COMPARATOR_NAME - 1);
-    }
-    std::memset(cConfig.comparator_ctx_str, 0, TDB_MAX_COMPARATOR_CTX);
-    if (!config.comparatorCtxStr.empty())
-    {
-        std::strncpy(cConfig.comparator_ctx_str, config.comparatorCtxStr.c_str(),
-                     TDB_MAX_COMPARATOR_CTX - 1);
-    }
-    cConfig.comparator_fn_cached = nullptr;
-    cConfig.comparator_ctx_cached = nullptr;
-    cConfig.commit_hook_fn = nullptr;
-    cConfig.commit_hook_ctx = nullptr;
-
-    int result = tidesdb_cf_config_save_to_ini(iniFile.c_str(), sectionName.c_str(), &cConfig);
-    checkResult(result, "failed to save config to INI");
+    return tidesdb_io_class_name(static_cast<tidesdb_io_class_t>(cls));
 }
 
-ColumnFamily::ColumnFamily(ColumnFamily&& other) noexcept : cf_(other.cf_)
+ColumnFamily::ColumnFamily(ColumnFamily&& other) noexcept
+    : db_(other.db_), cf_(other.cf_), hooks_(other.hooks_), name_(std::move(other.name_))
 {
+    other.db_ = nullptr;
     other.cf_ = nullptr;
+    other.hooks_ = nullptr;
 }
 
 ColumnFamily& ColumnFamily::operator=(ColumnFamily&& other) noexcept
 {
     if (this != &other)
     {
+        db_ = other.db_;
         cf_ = other.cf_;
+        hooks_ = other.hooks_;
+        name_ = std::move(other.name_);
+        other.db_ = nullptr;
         other.cf_ = nullptr;
+        other.hooks_ = nullptr;
     }
     return *this;
 }
 
-Stats ColumnFamily::getStats() const
+CfStats ColumnFamily::getStats() const
 {
-    tidesdb_stats_t* cStats = nullptr;
-    int result = tidesdb_get_stats(cf_, &cStats);
+    // heap allocated, the struct carries a full config and every per-level array
+    auto cStats = std::make_unique<tidesdb_cf_stats_t>();
+    int result = tidesdb_get_cf_stats(cf_, cStats.get());
     checkResult(result, "failed to get stats");
 
-    Stats stats;
+    CfStats stats;
     stats.numLevels = cStats->num_levels;
-    stats.memtableSize = cStats->memtable_size;
+    stats.config = fromCConfig(cStats->config);
 
-    if (cStats->num_levels > 0 && cStats->level_sizes != nullptr)
-    {
-        stats.levelSizes.resize(cStats->num_levels);
-        for (int i = 0; i < cStats->num_levels; ++i)
-        {
-            stats.levelSizes[i] = cStats->level_sizes[i];
-        }
-    }
+    const int levels = std::clamp(cStats->num_levels, 0, TDB_MAX_LEVELS);
+    stats.levelSizes.assign(cStats->level_sizes, cStats->level_sizes + levels);
+    stats.levelNumSSTables.assign(cStats->level_num_sstables, cStats->level_num_sstables + levels);
+    stats.levelKeyCounts.assign(cStats->level_key_counts, cStats->level_key_counts + levels);
+    stats.levelTombstoneCounts.assign(cStats->level_tombstone_counts,
+                                      cStats->level_tombstone_counts + levels);
 
-    if (cStats->num_levels > 0 && cStats->level_num_sstables != nullptr)
-    {
-        stats.levelNumSSTables.resize(cStats->num_levels);
-        for (int i = 0; i < cStats->num_levels; ++i)
-        {
-            stats.levelNumSSTables[i] = cStats->level_num_sstables[i];
-        }
-    }
-
-    // New stats fields
     stats.totalKeys = cStats->total_keys;
     stats.totalDataSize = cStats->total_data_size;
     stats.avgKeySize = cStats->avg_key_size;
     stats.avgValueSize = cStats->avg_value_size;
     stats.readAmp = cStats->read_amp;
-    stats.hitRate = cStats->hit_rate;
-
-    // B+tree stats
-    stats.useBtree = cStats->use_btree != 0;
     stats.btreeTotalNodes = cStats->btree_total_nodes;
     stats.btreeMaxHeight = cStats->btree_max_height;
     stats.btreeAvgHeight = cStats->btree_avg_height;
-
-    if (cStats->num_levels > 0 && cStats->level_key_counts != nullptr)
-    {
-        stats.levelKeyCounts.resize(cStats->num_levels);
-        for (int i = 0; i < cStats->num_levels; ++i)
-        {
-            stats.levelKeyCounts[i] = cStats->level_key_counts[i];
-        }
-    }
-
     stats.totalTombstones = cStats->total_tombstones;
     stats.tombstoneRatio = cStats->tombstone_ratio;
     stats.maxSstDensity = cStats->max_sst_density;
     stats.maxSstDensityLevel = cStats->max_sst_density_level;
-
     stats.walBytesWritten = cStats->wal_bytes_written;
     stats.flushBytesWritten = cStats->flush_bytes_written;
     stats.compactionBytesWritten = cStats->compaction_bytes_written;
     stats.compactionBytesRead = cStats->compaction_bytes_read;
     stats.userBytesWritten = cStats->user_bytes_written;
-    stats.flushCount = cStats->flush_count;
     stats.compactionCount = cStats->compaction_count;
-
-    if (cStats->num_levels > 0 && cStats->level_tombstone_counts != nullptr)
-    {
-        stats.levelTombstoneCounts.resize(cStats->num_levels);
-        for (int i = 0; i < cStats->num_levels; ++i)
-        {
-            stats.levelTombstoneCounts[i] = cStats->level_tombstone_counts[i];
-        }
-    }
-
-    if (cStats->config != nullptr)
-    {
-        ColumnFamilyConfig cfConfig;
-        cfConfig.writeBufferSize = cStats->config->write_buffer_size;
-        cfConfig.levelSizeRatio = cStats->config->level_size_ratio;
-        cfConfig.minLevels = cStats->config->min_levels;
-        cfConfig.dividingLevelOffset = cStats->config->dividing_level_offset;
-        cfConfig.klogValueThreshold = cStats->config->klog_value_threshold;
-        cfConfig.compressionAlgorithm = static_cast<CompressionAlgorithm>(
-            static_cast<int>(cStats->config->compression_algorithm));
-        cfConfig.enableBloomFilter = cStats->config->enable_bloom_filter != 0;
-        cfConfig.bloomFPR = cStats->config->bloom_fpr;
-        cfConfig.enableBlockIndexes = cStats->config->enable_block_indexes != 0;
-        cfConfig.indexSampleRatio = cStats->config->index_sample_ratio;
-        cfConfig.blockIndexPrefixLen = cStats->config->block_index_prefix_len;
-        cfConfig.syncMode = static_cast<SyncMode>(cStats->config->sync_mode);
-        cfConfig.syncIntervalUs = cStats->config->sync_interval_us;
-        cfConfig.comparatorName = cStats->config->comparator_name;
-        cfConfig.comparatorCtxStr = cStats->config->comparator_ctx_str;
-        cfConfig.skipListMaxLevel = cStats->config->skip_list_max_level;
-        cfConfig.skipListProbability = cStats->config->skip_list_probability;
-        cfConfig.defaultIsolationLevel =
-            static_cast<IsolationLevel>(cStats->config->default_isolation_level);
-        cfConfig.minDiskSpace = cStats->config->min_disk_space;
-        cfConfig.l1FileCountTrigger = cStats->config->l1_file_count_trigger;
-        cfConfig.l0QueueStallThreshold = cStats->config->l0_queue_stall_threshold;
-        cfConfig.tombstoneDensityTrigger = cStats->config->tombstone_density_trigger;
-        cfConfig.tombstoneDensityMinEntries = cStats->config->tombstone_density_min_entries;
-        cfConfig.useBtree = cStats->config->use_btree != 0;
-        cfConfig.objectLazyCompaction = cStats->config->object_lazy_compaction;
-        cfConfig.objectPrefetchCompaction = cStats->config->object_prefetch_compaction;
-        stats.config = cfConfig;
-    }
-
-    tidesdb_free_stats(cStats);
+    stats.unflushedKeyCount = cStats->unflushed_key_count;
+    stats.filterResidentBytes = cStats->filter_resident_bytes;
     return stats;
+}
+
+std::uint64_t ColumnFamily::estimateCardinality() const
+{
+    std::uint64_t estimate = 0;
+    int result = tidesdb_cf_estimate_cardinality(cf_, &estimate);
+    checkResult(result, "failed to estimate cardinality");
+    return estimate;
+}
+
+RangeStats ColumnFamily::rangeStats(std::string_view keyA, std::string_view keyB) const
+{
+    tidesdb_range_stats_t cStats{};
+    int result =
+        tidesdb_range_stats(db_, cf_, bytes(keyA), keyA.size(), bytes(keyB), keyB.size(), &cStats);
+    checkResult(result, "failed to get range stats");
+
+    RangeStats stats;
+    stats.sstablesOverlapping = cStats.sstables_overlapping;
+    stats.estimatedKeys = cStats.estimated_keys;
+    stats.keysExact = cStats.keys_exact != 0;
+    return stats;
+}
+
+RangeStats ColumnFamily::rangeStats(const std::vector<std::uint8_t>& keyA,
+                                    const std::vector<std::uint8_t>& keyB) const
+{
+    return rangeStats(std::string_view(reinterpret_cast<const char*>(keyA.data()), keyA.size()),
+                      std::string_view(reinterpret_cast<const char*>(keyB.data()), keyB.size()));
 }
 
 void ColumnFamily::compact()
 {
-    int result = tidesdb_compact(cf_);
+    int result = tidesdb_compact(db_, cf_);
     checkResult(result, "failed to compact column family");
 }
 
@@ -336,7 +342,7 @@ void ColumnFamily::compactRange(const std::optional<std::vector<std::uint8_t>>& 
         endPtr = endSize > 0 ? endKey->data() : nullptr;
     }
 
-    int result = tidesdb_compact_range(cf_, startPtr, startSize, endPtr, endSize);
+    int result = tidesdb_compact_range(db_, cf_, startPtr, startSize, endPtr, endSize);
     checkResult(result, "failed to compact range");
 }
 
@@ -348,7 +354,7 @@ void ColumnFamily::compactRange(const std::optional<std::string_view>& startKey,
     if (startKey.has_value())
     {
         startSize = startKey->size();
-        startPtr = startSize > 0 ? reinterpret_cast<const uint8_t*>(startKey->data()) : nullptr;
+        startPtr = startSize > 0 ? bytes(*startKey) : nullptr;
     }
 
     const uint8_t* endPtr = nullptr;
@@ -356,34 +362,11 @@ void ColumnFamily::compactRange(const std::optional<std::string_view>& startKey,
     if (endKey.has_value())
     {
         endSize = endKey->size();
-        endPtr = endSize > 0 ? reinterpret_cast<const uint8_t*>(endKey->data()) : nullptr;
+        endPtr = endSize > 0 ? bytes(*endKey) : nullptr;
     }
 
-    int result = tidesdb_compact_range(cf_, startPtr, startSize, endPtr, endSize);
+    int result = tidesdb_compact_range(db_, cf_, startPtr, startSize, endPtr, endSize);
     checkResult(result, "failed to compact range");
-}
-
-void ColumnFamily::flushMemtable()
-{
-    int result = tidesdb_flush_memtable(cf_);
-    checkResult(result, "failed to flush memtable");
-}
-
-void ColumnFamily::purge()
-{
-    int result = tidesdb_purge_cf(cf_);
-    checkResult(result, "failed to purge column family");
-}
-
-void ColumnFamily::syncWal()
-{
-    int result = tidesdb_sync_wal(cf_);
-    checkResult(result, "failed to sync WAL");
-}
-
-bool ColumnFamily::isFlushing() const
-{
-    return tidesdb_is_flushing(cf_) != 0;
 }
 
 bool ColumnFamily::isCompacting() const
@@ -391,86 +374,42 @@ bool ColumnFamily::isCompacting() const
     return tidesdb_is_compacting(cf_) != 0;
 }
 
-double ColumnFamily::rangeCost(std::string_view keyA, std::string_view keyB) const
-{
-    double cost = 0.0;
-    int result =
-        tidesdb_range_cost(cf_, reinterpret_cast<const uint8_t*>(keyA.data()), keyA.size(),
-                           reinterpret_cast<const uint8_t*>(keyB.data()), keyB.size(), &cost);
-    checkResult(result, "failed to estimate range cost");
-    return cost;
-}
-
-double ColumnFamily::rangeCost(const std::vector<std::uint8_t>& keyA,
-                               const std::vector<std::uint8_t>& keyB) const
-{
-    double cost = 0.0;
-    int result = tidesdb_range_cost(cf_, keyA.data(), keyA.size(), keyB.data(), keyB.size(), &cost);
-    checkResult(result, "failed to estimate range cost");
-    return cost;
-}
-
 void ColumnFamily::setCommitHook(tidesdb_commit_hook_fn fn, void* ctx)
 {
-    int result = tidesdb_cf_set_commit_hook(cf_, fn, ctx);
+    int result = tidesdb_cf_set_commit_hook(db_, cf_, fn, ctx);
     checkResult(result, "failed to set commit hook");
+}
+
+void ColumnFamily::setCommitHook(CommitHook hook)
+{
+    if (!hook)
+    {
+        clearCommitHook();
+        return;
+    }
+    if (hooks_ == nullptr)
+    {
+        throw Exception(ErrorCode::InvalidArgs, "failed to set commit hook: invalid handle");
+    }
+
+    auto owned = std::make_unique<CommitHook>(std::move(hook));
+    // hold the lock across the swap so a hook the engine can still call is never released
+    std::lock_guard<std::mutex> lock(hooks_->mutex);
+    int result = tidesdb_cf_set_commit_hook(db_, cf_, commitHookTrampoline, owned.get());
+    checkResult(result, "failed to set commit hook");
+    hooks_->hooks.push_back(std::move(owned));
 }
 
 void ColumnFamily::clearCommitHook()
 {
-    int result = tidesdb_cf_set_commit_hook(cf_, nullptr, nullptr);
+    int result = tidesdb_cf_set_commit_hook(db_, cf_, nullptr, nullptr);
     checkResult(result, "failed to clear commit hook");
 }
 
 void ColumnFamily::updateRuntimeConfig(const ColumnFamilyConfig& config, bool persistToDisk)
 {
-    tidesdb_column_family_config_t cConfig;
-    cConfig.write_buffer_size = config.writeBufferSize;
-    cConfig.level_size_ratio = config.levelSizeRatio;
-    cConfig.min_levels = config.minLevels;
-    cConfig.dividing_level_offset = config.dividingLevelOffset;
-    cConfig.klog_value_threshold = config.klogValueThreshold;
-    cConfig.compression_algorithm =
-        static_cast<::compression_algorithm>(config.compressionAlgorithm);
-    cConfig.enable_bloom_filter = config.enableBloomFilter ? 1 : 0;
-    cConfig.bloom_fpr = config.bloomFPR;
-    cConfig.enable_block_indexes = config.enableBlockIndexes ? 1 : 0;
-    cConfig.index_sample_ratio = config.indexSampleRatio;
-    cConfig.block_index_prefix_len = config.blockIndexPrefixLen;
-    cConfig.sync_mode = static_cast<int>(config.syncMode);
-    cConfig.sync_interval_us = config.syncIntervalUs;
-    cConfig.skip_list_max_level = config.skipListMaxLevel;
-    cConfig.skip_list_probability = config.skipListProbability;
-    cConfig.default_isolation_level =
-        static_cast<tidesdb_isolation_level_t>(config.defaultIsolationLevel);
-    cConfig.min_disk_space = config.minDiskSpace;
-    cConfig.l1_file_count_trigger = config.l1FileCountTrigger;
-    cConfig.l0_queue_stall_threshold = config.l0QueueStallThreshold;
-    cConfig.tombstone_density_trigger = config.tombstoneDensityTrigger;
-    cConfig.tombstone_density_min_entries = config.tombstoneDensityMinEntries;
-    cConfig.use_btree = config.useBtree ? 1 : 0;
-    cConfig.object_target_file_size = 0; /* retired, reserved in C for ABI compatibility */
-    cConfig.object_lazy_compaction = config.objectLazyCompaction;
-    cConfig.object_prefetch_compaction = config.objectPrefetchCompaction;
-
-    std::memset(cConfig.comparator_name, 0, TDB_MAX_COMPARATOR_NAME);
-    if (!config.comparatorName.empty())
-    {
-        std::strncpy(cConfig.comparator_name, config.comparatorName.c_str(),
-                     TDB_MAX_COMPARATOR_NAME - 1);
-    }
-    std::memset(cConfig.comparator_ctx_str, 0, TDB_MAX_COMPARATOR_CTX);
-    if (!config.comparatorCtxStr.empty())
-    {
-        std::strncpy(cConfig.comparator_ctx_str, config.comparatorCtxStr.c_str(),
-                     TDB_MAX_COMPARATOR_CTX - 1);
-    }
-    cConfig.comparator_fn_cached = nullptr;
-    cConfig.comparator_ctx_cached = nullptr;
-    cConfig.commit_hook_fn = nullptr;
-    cConfig.commit_hook_ctx = nullptr;
-
-    int result = tidesdb_cf_update_runtime_config(cf_, &cConfig, persistToDisk ? 1 : 0);
+    tidesdb_column_family_config_t cConfig = toCConfig(config);
+    int result = tidesdb_cf_update_runtime_config(db_, cf_, &cConfig, persistToDisk ? 1 : 0);
     checkResult(result, "failed to update runtime config");
 }
 
@@ -502,29 +441,50 @@ Iterator::~Iterator()
     }
 }
 
+namespace
+{
+
+// A positioning call that finds no entry leaves the iterator invalid rather than failing.
+void checkPosition(int result, const std::string& context)
+{
+    if (result != TDB_ERR_NOT_FOUND)
+    {
+        checkResult(result, context);
+    }
+}
+
+}  // anonymous namespace
+
 void Iterator::seekToFirst()
 {
-    int result = tidesdb_iter_seek_to_first(iter_);
-    checkResult(result, "failed to seek to first");
+    checkPosition(tidesdb_iter_seek_to_first(iter_), "failed to seek to first");
 }
 
 void Iterator::seekToLast()
 {
-    int result = tidesdb_iter_seek_to_last(iter_);
-    checkResult(result, "failed to seek to last");
+    checkPosition(tidesdb_iter_seek_to_last(iter_), "failed to seek to last");
 }
 
 void Iterator::seek(std::string_view key)
 {
-    int result = tidesdb_iter_seek(iter_, reinterpret_cast<const uint8_t*>(key.data()), key.size());
-    checkResult(result, "failed to seek");
+    checkPosition(tidesdb_iter_seek(iter_, bytes(key), key.size()), "failed to seek");
+}
+
+void Iterator::seek(const std::vector<std::uint8_t>& key)
+{
+    checkPosition(tidesdb_iter_seek(iter_, key.data(), key.size()), "failed to seek");
 }
 
 void Iterator::seekForPrev(std::string_view key)
 {
-    int result =
-        tidesdb_iter_seek_for_prev(iter_, reinterpret_cast<const uint8_t*>(key.data()), key.size());
-    checkResult(result, "failed to seek for prev");
+    checkPosition(tidesdb_iter_seek_for_prev(iter_, bytes(key), key.size()),
+                  "failed to seek for prev");
+}
+
+void Iterator::seekForPrev(const std::vector<std::uint8_t>& key)
+{
+    checkPosition(tidesdb_iter_seek_for_prev(iter_, key.data(), key.size()),
+                  "failed to seek for prev");
 }
 
 bool Iterator::valid() const
@@ -534,20 +494,12 @@ bool Iterator::valid() const
 
 void Iterator::next()
 {
-    int result = tidesdb_iter_next(iter_);
-    if (result != TDB_SUCCESS && result != TDB_ERR_NOT_FOUND)
-    {
-        checkResult(result, "failed to move to next");
-    }
+    checkPosition(tidesdb_iter_next(iter_), "failed to move to next");
 }
 
 void Iterator::prev()
 {
-    int result = tidesdb_iter_prev(iter_);
-    if (result != TDB_SUCCESS && result != TDB_ERR_NOT_FOUND)
-    {
-        checkResult(result, "failed to move to prev");
-    }
+    checkPosition(tidesdb_iter_prev(iter_), "failed to move to prev");
 }
 
 std::vector<std::uint8_t> Iterator::key() const
@@ -557,9 +509,7 @@ std::vector<std::uint8_t> Iterator::key() const
 
     int result = tidesdb_iter_key(iter_, &keyData, &keySize);
     checkResult(result, "failed to get key");
-
-    std::vector<std::uint8_t> keyVec(keyData, keyData + keySize);
-    return keyVec;
+    return takeBuffer(keyData, keySize);
 }
 
 std::vector<std::uint8_t> Iterator::value() const
@@ -569,9 +519,7 @@ std::vector<std::uint8_t> Iterator::value() const
 
     int result = tidesdb_iter_value(iter_, &valueData, &valueSize);
     checkResult(result, "failed to get value");
-
-    std::vector<std::uint8_t> valueVec(valueData, valueData + valueSize);
-    return valueVec;
+    return takeBuffer(valueData, valueSize);
 }
 
 std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> Iterator::keyValue() const
@@ -584,8 +532,44 @@ std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> Iterator::keyVal
     int result = tidesdb_iter_key_value(iter_, &keyData, &keySize, &valueData, &valueSize);
     checkResult(result, "failed to get key-value");
 
-    return {std::vector<std::uint8_t>(keyData, keyData + keySize),
-            std::vector<std::uint8_t>(valueData, valueData + valueSize)};
+    auto key = takeBuffer(keyData, keySize);
+    auto value = takeBuffer(valueData, valueSize);
+    return {std::move(key), std::move(value)};
+}
+
+std::optional<std::time_t> Iterator::ttl() const
+{
+    std::time_t ttl = -1;
+    int result = tidesdb_iter_ttl(iter_, &ttl);
+    checkResult(result, "failed to get ttl");
+    return ttlFromC(ttl);
+}
+
+Snapshot::Snapshot(Snapshot&& other) noexcept : snapshot_(other.snapshot_)
+{
+    other.snapshot_ = nullptr;
+}
+
+Snapshot& Snapshot::operator=(Snapshot&& other) noexcept
+{
+    if (this != &other)
+    {
+        tidesdb_snapshot_release(snapshot_);
+        snapshot_ = other.snapshot_;
+        other.snapshot_ = nullptr;
+    }
+    return *this;
+}
+
+Snapshot::~Snapshot()
+{
+    tidesdb_snapshot_release(snapshot_);
+    snapshot_ = nullptr;
+}
+
+std::uint64_t Snapshot::seq() const noexcept
+{
+    return tidesdb_snapshot_seq(snapshot_);
 }
 
 Transaction::Transaction(Transaction&& other) noexcept : txn_(other.txn_)
@@ -616,21 +600,28 @@ Transaction::~Transaction()
     }
 }
 
+namespace
+{
+
+std::string_view view(const std::vector<std::uint8_t>& data)
+{
+    return std::string_view(reinterpret_cast<const char*>(data.data()), data.size());
+}
+
+}  // anonymous namespace
+
 void Transaction::put(ColumnFamily& cf, std::string_view key, std::string_view value,
                       std::time_t ttl)
 {
     int result =
-        tidesdb_txn_put(txn_, cf.handle(), reinterpret_cast<const uint8_t*>(key.data()), key.size(),
-                        reinterpret_cast<const uint8_t*>(value.data()), value.size(), ttl);
+        tidesdb_txn_put(txn_, cf.handle(), bytes(key), key.size(), bytes(value), value.size(), ttl);
     checkResult(result, "failed to put key-value pair");
 }
 
 void Transaction::put(ColumnFamily& cf, const std::vector<std::uint8_t>& key,
                       const std::vector<std::uint8_t>& value, std::time_t ttl)
 {
-    int result =
-        tidesdb_txn_put(txn_, cf.handle(), key.data(), key.size(), value.data(), value.size(), ttl);
-    checkResult(result, "failed to put key-value pair");
+    put(cf, view(key), view(value), ttl);
 }
 
 std::vector<std::uint8_t> Transaction::get(ColumnFamily& cf, std::string_view key)
@@ -638,52 +629,150 @@ std::vector<std::uint8_t> Transaction::get(ColumnFamily& cf, std::string_view ke
     uint8_t* valueData = nullptr;
     size_t valueSize = 0;
 
-    int result = tidesdb_txn_get(txn_, cf.handle(), reinterpret_cast<const uint8_t*>(key.data()),
-                                 key.size(), &valueData, &valueSize);
+    int result = tidesdb_txn_get(txn_, cf.handle(), bytes(key), key.size(), &valueData, &valueSize);
     checkResult(result, "failed to get value");
-
-    std::vector<std::uint8_t> valueVec(valueData, valueData + valueSize);
-    tidesdb_free(valueData);
-    return valueVec;
+    return takeBuffer(valueData, valueSize);
 }
 
 std::vector<std::uint8_t> Transaction::get(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
 {
+    return get(cf, view(key));
+}
+
+std::vector<std::uint8_t> Transaction::getNotrack(ColumnFamily& cf, std::string_view key)
+{
     uint8_t* valueData = nullptr;
     size_t valueSize = 0;
 
-    int result = tidesdb_txn_get(txn_, cf.handle(), key.data(), key.size(), &valueData, &valueSize);
-    checkResult(result, "failed to get value");
+    int result =
+        tidesdb_txn_get_notrack(txn_, cf.handle(), bytes(key), key.size(), &valueData, &valueSize);
+    checkResult(result, "failed to get value without tracking");
+    return takeBuffer(valueData, valueSize);
+}
 
-    std::vector<std::uint8_t> valueVec(valueData, valueData + valueSize);
-    tidesdb_free(valueData);
-    return valueVec;
+std::vector<std::uint8_t> Transaction::getNotrack(ColumnFamily& cf,
+                                                  const std::vector<std::uint8_t>& key)
+{
+    return getNotrack(cf, view(key));
+}
+
+LatestValue Transaction::getLatest(ColumnFamily& cf, std::string_view key)
+{
+    uint8_t* valueData = nullptr;
+    size_t valueSize = 0;
+    std::uint64_t seq = 0;
+
+    int result = tidesdb_txn_get_latest(txn_, cf.handle(), bytes(key), key.size(), &valueData,
+                                        &valueSize, &seq);
+    LatestValue latest;
+    latest.seq = seq;
+    if (result == TDB_ERR_NOT_FOUND)
+    {
+        return latest;
+    }
+    checkResult(result, "failed to get latest value");
+    latest.value = takeBuffer(valueData, valueSize);
+    return latest;
+}
+
+LatestValue Transaction::getLatest(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
+{
+    return getLatest(cf, view(key));
+}
+
+void Transaction::setWriteBase(ColumnFamily& cf, std::string_view key, std::uint64_t base)
+{
+    int result = tidesdb_txn_set_write_base(txn_, cf.handle(), bytes(key), key.size(), base);
+    checkResult(result, "failed to set write base");
+}
+
+void Transaction::setWriteBase(ColumnFamily& cf, const std::vector<std::uint8_t>& key,
+                               std::uint64_t base)
+{
+    setWriteBase(cf, view(key), base);
+}
+
+std::optional<std::time_t> Transaction::getTtl(ColumnFamily& cf, std::string_view key)
+{
+    std::time_t ttl = -1;
+    int result = tidesdb_txn_get_ttl(txn_, cf.handle(), bytes(key), key.size(), &ttl);
+    checkResult(result, "failed to get ttl");
+    return ttlFromC(ttl);
+}
+
+std::optional<std::time_t> Transaction::getTtl(ColumnFamily& cf,
+                                               const std::vector<std::uint8_t>& key)
+{
+    return getTtl(cf, view(key));
+}
+
+bool Transaction::contains(ColumnFamily& cf, std::string_view key)
+{
+    int result = tidesdb_txn_contains(txn_, cf.handle(), bytes(key), key.size());
+    if (result == TDB_ERR_NOT_FOUND)
+    {
+        return false;
+    }
+    checkResult(result, "failed to check key");
+    return true;
+}
+
+bool Transaction::contains(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
+{
+    return contains(cf, view(key));
 }
 
 void Transaction::del(ColumnFamily& cf, std::string_view key)
 {
-    int result = tidesdb_txn_delete(txn_, cf.handle(), reinterpret_cast<const uint8_t*>(key.data()),
-                                    key.size());
+    int result = tidesdb_txn_delete(txn_, cf.handle(), bytes(key), key.size());
     checkResult(result, "failed to delete key");
 }
 
 void Transaction::del(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
 {
-    int result = tidesdb_txn_delete(txn_, cf.handle(), key.data(), key.size());
-    checkResult(result, "failed to delete key");
+    del(cf, view(key));
 }
 
 void Transaction::singleDelete(ColumnFamily& cf, std::string_view key)
 {
-    int result = tidesdb_txn_single_delete(
-        txn_, cf.handle(), reinterpret_cast<const uint8_t*>(key.data()), key.size());
+    int result = tidesdb_txn_single_delete(txn_, cf.handle(), bytes(key), key.size());
     checkResult(result, "failed to single-delete key");
 }
 
 void Transaction::singleDelete(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
 {
-    int result = tidesdb_txn_single_delete(txn_, cf.handle(), key.data(), key.size());
-    checkResult(result, "failed to single-delete key");
+    singleDelete(cf, view(key));
+}
+
+void Transaction::deleteRange(ColumnFamily& cf, std::string_view lo,
+                              const std::optional<std::string_view>& hi)
+{
+    const uint8_t* hiPtr = hi.has_value() ? bytes(*hi) : nullptr;
+    const size_t hiSize = hi.has_value() ? hi->size() : 0;
+    int result = tidesdb_txn_delete_range(txn_, cf.handle(), bytes(lo), lo.size(), hiPtr, hiSize);
+    checkResult(result, "failed to delete range");
+}
+
+void Transaction::deleteRange(ColumnFamily& cf, const std::vector<std::uint8_t>& lo,
+                              const std::optional<std::vector<std::uint8_t>>& hi)
+{
+    std::optional<std::string_view> hiView;
+    if (hi.has_value())
+    {
+        hiView = view(*hi);
+    }
+    deleteRange(cf, view(lo), hiView);
+}
+
+void Transaction::deletePrefix(ColumnFamily& cf, std::string_view prefix)
+{
+    int result = tidesdb_txn_delete_prefix(txn_, cf.handle(), bytes(prefix), prefix.size());
+    checkResult(result, "failed to delete prefix");
+}
+
+void Transaction::deletePrefix(ColumnFamily& cf, const std::vector<std::uint8_t>& prefix)
+{
+    deletePrefix(cf, view(prefix));
 }
 
 void Transaction::commit()
@@ -724,15 +813,79 @@ Iterator Transaction::newIterator(ColumnFamily& cf)
     return Iterator(iter);
 }
 
+Iterator Transaction::newRangeIterator(ColumnFamily& cf, std::string_view lower,
+                                       std::string_view upper)
+{
+    tidesdb_iter_t* iter = nullptr;
+    int result = tidesdb_iter_new_range(txn_, cf.handle(), bytes(lower), lower.size(), bytes(upper),
+                                        upper.size(), &iter);
+    checkResult(result, "failed to create range iterator");
+    return Iterator(iter);
+}
+
+Iterator Transaction::newRangeIterator(ColumnFamily& cf, const std::vector<std::uint8_t>& lower,
+                                       const std::vector<std::uint8_t>& upper)
+{
+    return newRangeIterator(cf, view(lower), view(upper));
+}
+
 void Transaction::reset(IsolationLevel isolation)
 {
+    checkIsolation(isolation, "failed to reset transaction");
     int result = tidesdb_txn_reset(txn_, static_cast<tidesdb_isolation_level_t>(isolation));
     checkResult(result, "failed to reset transaction");
 }
 
-TidesDB::TidesDB(const Config& config)
+void Transaction::setTimeout(std::int64_t seconds)
 {
-    tidesdb_config_t cConfig;
+    int result = tidesdb_txn_set_timeout(txn_, seconds);
+    checkResult(result, "failed to set transaction timeout");
+}
+
+void Transaction::requestAbort() const noexcept
+{
+    tidesdb_txn_request_abort(txn_);
+}
+
+std::uint64_t Transaction::readSnapshot() const noexcept
+{
+    return tidesdb_txn_read_snapshot(txn_);
+}
+
+TxnState Transaction::state() const
+{
+    tidesdb_txn_state_t cState = TDB_TXN_STATE_ACTIVE;
+    int result = tidesdb_txn_state(txn_, &cState);
+    checkResult(result, "failed to get transaction state");
+    return static_cast<TxnState>(cState);
+}
+
+void Transaction::prepare(std::string_view xid)
+{
+    int result = tidesdb_txn_prepare(txn_, bytes(xid), xid.size());
+    checkResult(result, "failed to prepare transaction");
+}
+
+void Transaction::prepare(const std::vector<std::uint8_t>& xid)
+{
+    prepare(view(xid));
+}
+
+void Transaction::commitPrepared()
+{
+    int result = tidesdb_txn_commit_prepared(txn_);
+    checkResult(result, "failed to commit prepared transaction");
+}
+
+void Transaction::rollbackPrepared()
+{
+    int result = tidesdb_txn_rollback_prepared(txn_);
+    checkResult(result, "failed to rollback prepared transaction");
+}
+
+TidesDB::TidesDB(const Config& config) : hooks_(std::make_unique<detail::HookRegistry>())
+{
+    tidesdb_config_t cConfig = tidesdb_default_config();
     cConfig.db_path = const_cast<char*>(config.dbPath.c_str());
     cConfig.num_flush_threads = config.numFlushThreads;
     cConfig.num_compaction_threads = config.numCompactionThreads;
@@ -741,49 +894,22 @@ TidesDB::TidesDB(const Config& config)
     cConfig.max_open_sstables = config.maxOpenSSTables;
     cConfig.log_to_file = config.logToFile ? 1 : 0;
     cConfig.log_truncation_at = config.logTruncationAt;
-    cConfig.max_memory_usage = config.maxMemoryUsage;
-    cConfig.unified_memtable = config.unifiedMemtable ? 1 : 0;
-    cConfig.unified_memtable_write_buffer_size = config.unifiedMemtableWriteBufferSize;
-    cConfig.unified_memtable_skip_list_max_level = config.unifiedMemtableSkipListMaxLevel;
-    cConfig.unified_memtable_skip_list_probability = config.unifiedMemtableSkipListProbability;
-    cConfig.unified_memtable_sync_mode = static_cast<int>(config.unifiedMemtableSyncMode);
-    cConfig.unified_memtable_sync_interval_us = config.unifiedMemtableSyncIntervalUs;
-    cConfig.max_concurrent_flushes = config.maxConcurrentFlushes;
-    cConfig.finish_compactions_on_close = config.finishCompactionsOnClose ? 1 : 0;
-    cConfig.object_store = config.objectStore;
-
-    tidesdb_objstore_config_t osCfg;
-    if (config.objectStoreConfig.has_value())
-    {
-        const auto& os = config.objectStoreConfig.value();
-        osCfg.local_cache_path = os.localCachePath.empty() ? nullptr : os.localCachePath.c_str();
-        osCfg.local_cache_max_bytes = os.localCacheMaxBytes;
-        osCfg.cache_on_read = os.cacheOnRead ? 1 : 0;
-        osCfg.cache_on_write = os.cacheOnWrite ? 1 : 0;
-        osCfg.max_concurrent_uploads = os.maxConcurrentUploads;
-        osCfg.max_concurrent_downloads = os.maxConcurrentDownloads;
-        osCfg.multipart_threshold = os.multipartThreshold;
-        osCfg.multipart_part_size = os.multipartPartSize;
-        osCfg.sync_manifest_to_object = os.syncManifestToObject ? 1 : 0;
-        osCfg.replicate_wal = os.replicateWal ? 1 : 0;
-        osCfg.wal_upload_sync = os.walUploadSync ? 1 : 0;
-        osCfg.wal_sync_threshold_bytes = os.walSyncThresholdBytes;
-        osCfg.wal_sync_on_commit = os.walSyncOnCommit ? 1 : 0;
-        osCfg.replica_mode = os.replicaMode ? 1 : 0;
-        osCfg.replica_sync_interval_us = os.replicaSyncIntervalUs;
-        osCfg.replica_replay_wal = os.replicaReplayWal ? 1 : 0;
-        cConfig.object_store_config = &osCfg;
-    }
-    else
-    {
-        cConfig.object_store_config = nullptr;
-    }
+    cConfig.memtable_write_buffer_size = config.memtableWriteBufferSize;
+    cConfig.memtable_skip_list_max_level = config.memtableSkipListMaxLevel;
+    cConfig.memtable_skip_list_probability = config.memtableSkipListProbability;
+    cConfig.memtable_sync_mode = static_cast<int>(config.memtableSyncMode);
+    cConfig.memtable_sync_interval_us = config.memtableSyncIntervalUs;
+    cConfig.value_separation_threshold = config.valueSeparationThreshold;
+    cConfig.vlog_segment_size = config.vlogSegmentSize;
+    cConfig.memtable_l0_queue_stall_threshold = config.memtableL0QueueStallThreshold;
+    cConfig.memtable_idle_flush_seconds = config.memtableIdleFlushSeconds;
+    cConfig.txn_timeout_seconds = config.txnTimeoutSeconds;
 
     int result = tidesdb_open(&cConfig, &db_);
     checkResult(result, "failed to open database");
 }
 
-TidesDB::TidesDB(TidesDB&& other) noexcept : db_(other.db_)
+TidesDB::TidesDB(TidesDB&& other) noexcept : db_(other.db_), hooks_(std::move(other.hooks_))
 {
     other.db_ = nullptr;
 }
@@ -797,6 +923,7 @@ TidesDB& TidesDB::operator=(TidesDB&& other) noexcept
             tidesdb_close(db_);
         }
         db_ = other.db_;
+        hooks_ = std::move(other.hooks_);
         other.db_ = nullptr;
     }
     return *this;
@@ -804,6 +931,7 @@ TidesDB& TidesDB::operator=(TidesDB&& other) noexcept
 
 TidesDB::~TidesDB()
 {
+    // close before the hook registry is released, so no commit can reach a freed hook
     if (db_ != nullptr)
     {
         tidesdb_close(db_);
@@ -813,52 +941,7 @@ TidesDB::~TidesDB()
 
 void TidesDB::createColumnFamily(const std::string& name, const ColumnFamilyConfig& config)
 {
-    tidesdb_column_family_config_t cConfig;
-    cConfig.write_buffer_size = config.writeBufferSize;
-    cConfig.level_size_ratio = config.levelSizeRatio;
-    cConfig.min_levels = config.minLevels;
-    cConfig.dividing_level_offset = config.dividingLevelOffset;
-    cConfig.klog_value_threshold = config.klogValueThreshold;
-    cConfig.compression_algorithm =
-        static_cast<::compression_algorithm>(config.compressionAlgorithm);
-    cConfig.enable_bloom_filter = config.enableBloomFilter ? 1 : 0;
-    cConfig.bloom_fpr = config.bloomFPR;
-    cConfig.enable_block_indexes = config.enableBlockIndexes ? 1 : 0;
-    cConfig.index_sample_ratio = config.indexSampleRatio;
-    cConfig.block_index_prefix_len = config.blockIndexPrefixLen;
-    cConfig.sync_mode = static_cast<int>(config.syncMode);
-    cConfig.sync_interval_us = config.syncIntervalUs;
-    cConfig.skip_list_max_level = config.skipListMaxLevel;
-    cConfig.skip_list_probability = config.skipListProbability;
-    cConfig.default_isolation_level =
-        static_cast<tidesdb_isolation_level_t>(config.defaultIsolationLevel);
-    cConfig.min_disk_space = config.minDiskSpace;
-    cConfig.l1_file_count_trigger = config.l1FileCountTrigger;
-    cConfig.l0_queue_stall_threshold = config.l0QueueStallThreshold;
-    cConfig.tombstone_density_trigger = config.tombstoneDensityTrigger;
-    cConfig.tombstone_density_min_entries = config.tombstoneDensityMinEntries;
-    cConfig.use_btree = config.useBtree ? 1 : 0;
-    cConfig.object_target_file_size = 0; /* retired, reserved in C for ABI compatibility */
-    cConfig.object_lazy_compaction = config.objectLazyCompaction;
-    cConfig.object_prefetch_compaction = config.objectPrefetchCompaction;
-
-    std::memset(cConfig.comparator_name, 0, TDB_MAX_COMPARATOR_NAME);
-    if (!config.comparatorName.empty())
-    {
-        std::strncpy(cConfig.comparator_name, config.comparatorName.c_str(),
-                     TDB_MAX_COMPARATOR_NAME - 1);
-    }
-    std::memset(cConfig.comparator_ctx_str, 0, TDB_MAX_COMPARATOR_CTX);
-    if (!config.comparatorCtxStr.empty())
-    {
-        std::strncpy(cConfig.comparator_ctx_str, config.comparatorCtxStr.c_str(),
-                     TDB_MAX_COMPARATOR_CTX - 1);
-    }
-    cConfig.comparator_fn_cached = nullptr;
-    cConfig.comparator_ctx_cached = nullptr;
-    cConfig.commit_hook_fn = config.commitHookFn;
-    cConfig.commit_hook_ctx = config.commitHookCtx;
-
+    tidesdb_column_family_config_t cConfig = toCConfig(config);
     int result = tidesdb_create_column_family(db_, name.c_str(), &cConfig);
     checkResult(result, "failed to create column family");
 }
@@ -869,13 +952,6 @@ void TidesDB::dropColumnFamily(const std::string& name)
     checkResult(result, "failed to drop column family");
 }
 
-void TidesDB::deleteColumnFamily(ColumnFamily& cf)
-{
-    int result = tidesdb_delete_column_family(db_, cf.handle());
-    checkResult(result, "failed to delete column family");
-    cf.cf_ = nullptr;
-}
-
 ColumnFamily TidesDB::getColumnFamily(const std::string& name)
 {
     tidesdb_column_family_t* cf = tidesdb_get_column_family(db_, name.c_str());
@@ -883,7 +959,7 @@ ColumnFamily TidesDB::getColumnFamily(const std::string& name)
     {
         throw Exception(ErrorCode::NotFound, "column family not found: " + name);
     }
-    return ColumnFamily(cf);
+    return ColumnFamily(db_, cf, hooks_.get(), name);
 }
 
 std::vector<std::string> TidesDB::listColumnFamilies()
@@ -917,6 +993,7 @@ Transaction TidesDB::beginTransaction()
 
 Transaction TidesDB::beginTransaction(IsolationLevel isolation)
 {
+    checkIsolation(isolation, "failed to begin transaction with isolation");
     tidesdb_txn_t* txn = nullptr;
     int result = tidesdb_txn_begin_with_isolation(
         db_, static_cast<tidesdb_isolation_level_t>(isolation), &txn);
@@ -924,89 +1001,79 @@ Transaction TidesDB::beginTransaction(IsolationLevel isolation)
     return Transaction(txn);
 }
 
-DbStats TidesDB::getDbStats()
+Transaction TidesDB::beginTransaction(ColumnFamily& cf)
 {
-    tidesdb_db_stats_t cStats;
-    int result = tidesdb_get_db_stats(db_, &cStats);
-    checkResult(result, "failed to get database stats");
-
-    DbStats stats;
-    stats.numColumnFamilies = cStats.num_column_families;
-    stats.totalMemory = cStats.total_memory;
-    stats.availableMemory = cStats.available_memory;
-    stats.resolvedMemoryLimit = cStats.resolved_memory_limit;
-    stats.memoryPressureLevel = cStats.memory_pressure_level;
-    stats.flushPendingCount = cStats.flush_pending_count;
-    stats.totalMemtableBytes = cStats.total_memtable_bytes;
-    stats.totalImmutableCount = cStats.total_immutable_count;
-    stats.totalSstableCount = cStats.total_sstable_count;
-    stats.totalDataSizeBytes = cStats.total_data_size_bytes;
-    stats.numOpenSstables = cStats.num_open_sstables;
-    stats.globalSeq = cStats.global_seq;
-    stats.txnMemoryBytes = cStats.txn_memory_bytes;
-    stats.compactionQueueSize = cStats.compaction_queue_size;
-    stats.flushQueueSize = cStats.flush_queue_size;
-    stats.unifiedMemtableEnabled = cStats.unified_memtable_enabled != 0;
-    stats.unifiedMemtableBytes = cStats.unified_memtable_bytes;
-    stats.unifiedImmutableCount = cStats.unified_immutable_count;
-    stats.unifiedIsFlushing = cStats.unified_is_flushing != 0;
-    stats.unifiedNextCfIndex = cStats.unified_next_cf_index;
-    stats.unifiedWalGeneration = cStats.unified_wal_generation;
-    stats.objectStoreEnabled = cStats.object_store_enabled != 0;
-    stats.objectStoreConnector = cStats.object_store_connector ? cStats.object_store_connector : "";
-    stats.localCacheBytesUsed = cStats.local_cache_bytes_used;
-    stats.localCacheBytesMax = cStats.local_cache_bytes_max;
-    stats.localCacheNumFiles = cStats.local_cache_num_files;
-    stats.lastUploadedGeneration = cStats.last_uploaded_generation;
-    stats.uploadQueueDepth = cStats.upload_queue_depth;
-    stats.totalUploads = cStats.total_uploads;
-    stats.totalUploadFailures = cStats.total_upload_failures;
-    stats.replicaMode = cStats.replica_mode != 0;
-    stats.primaryEpoch = cStats.primary_epoch;
-    stats.seenEpoch = cStats.seen_epoch;
-
-    stats.uwalBytesWritten = cStats.uwal_bytes_written;
-    stats.walBytesWritten = cStats.wal_bytes_written;
-    stats.flushBytesWritten = cStats.flush_bytes_written;
-    stats.compactionBytesWritten = cStats.compaction_bytes_written;
-    stats.compactionBytesRead = cStats.compaction_bytes_read;
-    stats.userBytesWritten = cStats.user_bytes_written;
-    stats.flushCount = cStats.flush_count;
-    stats.compactionCount = cStats.compaction_count;
-
-    return stats;
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin_cf(db_, cf.handle(), &txn);
+    checkResult(result, "failed to begin transaction for column family");
+    return Transaction(txn);
 }
 
-CacheStats TidesDB::getCacheStats()
+Transaction TidesDB::beginTransactionAtSnapshot(const Snapshot& snapshot)
 {
-    tidesdb_cache_stats_t cStats;
-    int result = tidesdb_get_cache_stats(db_, &cStats);
-    checkResult(result, "failed to get cache stats");
-
-    CacheStats stats;
-    stats.enabled = cStats.enabled != 0;
-    stats.totalEntries = cStats.total_entries;
-    stats.totalBytes = cStats.total_bytes;
-    stats.hits = cStats.hits;
-    stats.misses = cStats.misses;
-    stats.hitRate = cStats.hit_rate;
-    stats.numPartitions = cStats.num_partitions;
-
-    return stats;
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin_at_snapshot(db_, snapshot.handle(), &txn);
+    checkResult(result, "failed to begin transaction at snapshot");
+    return Transaction(txn);
 }
 
-void TidesDB::registerComparator(const std::string& name, tidesdb_comparator_fn fn,
-                                 const std::string& ctxStr, void* ctx)
+Transaction TidesDB::beginTransactionAtSeq(std::uint64_t seq)
 {
-    const char* ctxStrPtr = ctxStr.empty() ? nullptr : ctxStr.c_str();
-    int result = tidesdb_register_comparator(db_, name.c_str(), fn, ctxStrPtr, ctx);
-    checkResult(result, "failed to register comparator");
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin_at_seq(db_, seq, &txn);
+    checkResult(result, "failed to begin transaction at sequence");
+    return Transaction(txn);
 }
 
-void TidesDB::getComparator(const std::string& name, tidesdb_comparator_fn* fn, void** ctx)
+Snapshot TidesDB::createSnapshot()
 {
-    int result = tidesdb_get_comparator(db_, name.c_str(), fn, ctx);
-    checkResult(result, "failed to get comparator");
+    tidesdb_snapshot_t* snapshot = nullptr;
+    int result = tidesdb_snapshot_create(db_, &snapshot);
+    checkResult(result, "failed to create snapshot");
+    return Snapshot(snapshot);
+}
+
+std::uint64_t TidesDB::oldestReadableSeq() const noexcept
+{
+    return tidesdb_oldest_readable_seq(db_);
+}
+
+std::vector<PreparedTransaction> TidesDB::recoverPrepared()
+{
+    int count = 0;
+    int result = tidesdb_recover_prepared(db_, nullptr, 0, &count);
+    checkResult(result, "failed to count prepared transactions");
+
+    std::vector<PreparedTransaction> prepared;
+    if (count <= 0)
+    {
+        return prepared;
+    }
+
+    // the set is fixed when the database opens, so the count cannot change between calls
+    std::vector<tidesdb_prepared_txn_t> cPrepared(static_cast<std::size_t>(count));
+    int filled = 0;
+    result = tidesdb_recover_prepared(db_, cPrepared.data(), count, &filled);
+    checkResult(result, "failed to recover prepared transactions");
+
+    filled = std::clamp(filled, 0, count);
+    prepared.reserve(static_cast<std::size_t>(filled));
+    for (int i = 0; i < filled; ++i)
+    {
+        const tidesdb_prepared_txn_t& entry = cPrepared[static_cast<std::size_t>(i)];
+        if (entry.txn == nullptr)
+        {
+            continue;
+        }
+        // the xid is borrowed from the database, so copy it out
+        std::vector<std::uint8_t> xid;
+        if (entry.xid != nullptr)
+        {
+            xid.assign(entry.xid, entry.xid + entry.xid_size);
+        }
+        prepared.push_back(PreparedTransaction{std::move(xid), Transaction(entry.txn)});
+    }
+    return prepared;
 }
 
 void TidesDB::renameColumnFamily(const std::string& oldName, const std::string& newName)
@@ -1021,59 +1088,176 @@ void TidesDB::cloneColumnFamily(const std::string& srcName, const std::string& d
     checkResult(result, "failed to clone column family");
 }
 
+void TidesDB::flushMemtable()
+{
+    int result = tidesdb_flush_memtable(db_);
+    checkResult(result, "failed to flush memtable");
+}
+
+bool TidesDB::isFlushing() const
+{
+    return tidesdb_is_flushing(db_) != 0;
+}
+
+void TidesDB::syncWal()
+{
+    int result = tidesdb_sync_wal(db_);
+    checkResult(result, "failed to sync WAL");
+}
+
 void TidesDB::backup(const std::string& dir)
 {
-    int result = tidesdb_backup(db_, const_cast<char*>(dir.c_str()));
+    int result = tidesdb_backup(db_, dir.c_str());
     checkResult(result, "failed to create backup");
 }
 
-void TidesDB::checkpoint(const std::string& dir)
+void TidesDB::checkpoint()
 {
-    int result = tidesdb_checkpoint(db_, dir.c_str());
+    int result = tidesdb_checkpoint(db_);
     checkResult(result, "failed to create checkpoint");
 }
 
-void TidesDB::purge()
+DbStats TidesDB::getDbStats()
 {
-    int result = tidesdb_purge(db_);
-    checkResult(result, "failed to purge database");
+    tidesdb_db_stats_t cStats{};
+    int result = tidesdb_get_db_stats(db_, &cStats);
+    checkResult(result, "failed to get database stats");
+
+    DbStats stats;
+    stats.numColumnFamilies = cStats.num_column_families;
+    stats.immutableMemtableCount = cStats.immutable_memtable_count;
+    stats.compactionPendingCount = cStats.compaction_pending_count;
+    stats.totalSstableCount = cStats.total_sstable_count;
+    stats.totalDataSizeBytes = cStats.total_data_size_bytes;
+    stats.numOpenSstables = cStats.num_open_sstables;
+    stats.globalSeq = cStats.global_seq;
+    stats.minSnapshotSeq = cStats.min_snapshot_seq;
+    stats.activeTxnCount = cStats.active_txn_count;
+    stats.txnMemoryBytes = cStats.txn_memory_bytes;
+    stats.txnCommits = cStats.txn_commits;
+    stats.txnConflicts = cStats.txn_conflicts;
+    stats.memtableBytes = cStats.memtable_bytes;
+    stats.isFlushing = cStats.is_flushing != 0;
+    stats.nextCfIndex = cStats.next_cf_index;
+    stats.walGeneration = cStats.wal_generation;
+    stats.flushCount = cStats.flush_count;
+    stats.compactionCount = cStats.compaction_count;
+    stats.flushBytesWritten = cStats.flush_bytes_written;
+    stats.compactionBytesWritten = cStats.compaction_bytes_written;
+    stats.compactionBytesRead = cStats.compaction_bytes_read;
+    stats.walBytesWritten = cStats.wal_bytes_written;
+    stats.userBytesWritten = cStats.user_bytes_written;
+    stats.vlogFileSize = cStats.vlog_file_size;
+    stats.vlogValueCount = cStats.vlog_value_count;
+    stats.vlogUsedBytes = cStats.vlog_used_bytes;
+    stats.vlogStoredBytes = cStats.vlog_stored_bytes;
+    stats.vlogLiveBytes = cStats.vlog_live_bytes;
+    stats.vlogSegmentCount = cStats.vlog_segment_count;
+    stats.vlogBytesWritten = cStats.vlog_bytes_written;
+    stats.vlogDeadBytes = cStats.vlog_dead_bytes;
+    stats.vlogReclaimCalls = cStats.vlog_reclaim_calls;
+    stats.vlogReclaimPasses = cStats.vlog_reclaim_passes;
+    stats.vlogSegmentsRetired = cStats.vlog_segments_retired;
+    stats.vlogSegmentsDrainable = cStats.vlog_segments_drainable;
+    stats.writesThrottled = cStats.writes_throttled;
+    stats.writesBlocked = cStats.writes_blocked;
+    stats.writeStallUs = cStats.write_stall_us;
+    stats.writeStallCeilingHits = cStats.write_stall_ceiling_hits;
+    return stats;
 }
 
-void TidesDB::promoteToPrimary()
+CacheStats TidesDB::getCacheStats()
 {
-    int result = tidesdb_promote_to_primary(db_);
-    checkResult(result, "failed to promote to primary");
+    tidesdb_cache_stats_t cStats{};
+    int result = tidesdb_get_cache_stats(db_, &cStats);
+    checkResult(result, "failed to get cache stats");
+
+    CacheStats stats;
+    stats.enabled = cStats.enabled != 0;
+    stats.totalEntries = cStats.total_entries;
+    stats.totalBytes = cStats.total_bytes;
+    stats.hits = cStats.hits;
+    stats.misses = cStats.misses;
+    stats.hitRate = cStats.hit_rate;
+    stats.numPartitions = cStats.num_partitions;
+    return stats;
 }
 
-void TidesDB::cancelBackgroundWork()
+StallStats TidesDB::getStallStats()
 {
-    int result = tidesdb_cancel_background_work(db_);
-    checkResult(result, "failed to cancel background work");
+    tidesdb_stall_stats_t cStats{};
+    int result = tidesdb_get_stall_stats(db_, &cStats);
+    checkResult(result, "failed to get stall stats");
+
+    StallStats stats;
+    for (std::size_t i = 0; i < stats.reasons.size(); ++i)
+    {
+        stats.reasons[i].count = cStats.reasons[i].count;
+        stats.reasons[i].totalUs = cStats.reasons[i].total_us;
+        stats.reasons[i].maxUs = cStats.reasons[i].max_us;
+    }
+    return stats;
 }
 
-ObjectStoreConfig ObjectStoreConfig::defaultConfig()
+IoStats TidesDB::getIoStats()
 {
-    tidesdb_objstore_config_t cCfg = tidesdb_objstore_default_config();
+    tidesdb_io_stats_t cStats{};
+    int result = tidesdb_get_io_stats(db_, &cStats);
+    checkResult(result, "failed to get io stats");
 
-    ObjectStoreConfig cfg;
-    cfg.localCachePath = cCfg.local_cache_path ? cCfg.local_cache_path : "";
-    cfg.localCacheMaxBytes = cCfg.local_cache_max_bytes;
-    cfg.cacheOnRead = cCfg.cache_on_read != 0;
-    cfg.cacheOnWrite = cCfg.cache_on_write != 0;
-    cfg.maxConcurrentUploads = cCfg.max_concurrent_uploads;
-    cfg.maxConcurrentDownloads = cCfg.max_concurrent_downloads;
-    cfg.multipartThreshold = cCfg.multipart_threshold;
-    cfg.multipartPartSize = cCfg.multipart_part_size;
-    cfg.syncManifestToObject = cCfg.sync_manifest_to_object != 0;
-    cfg.replicateWal = cCfg.replicate_wal != 0;
-    cfg.walUploadSync = cCfg.wal_upload_sync != 0;
-    cfg.walSyncThresholdBytes = cCfg.wal_sync_threshold_bytes;
-    cfg.walSyncOnCommit = cCfg.wal_sync_on_commit != 0;
-    cfg.replicaMode = cCfg.replica_mode != 0;
-    cfg.replicaSyncIntervalUs = cCfg.replica_sync_interval_us;
-    cfg.replicaReplayWal = cCfg.replica_replay_wal != 0;
+    IoStats stats;
+    for (std::size_t i = 0; i < stats.classes.size(); ++i)
+    {
+        stats.classes[i].ops = cStats.classes[i].ops;
+        stats.classes[i].bytes = cStats.classes[i].bytes;
+        stats.classes[i].totalUs = cStats.classes[i].total_us;
+        stats.classes[i].maxUs = cStats.classes[i].max_us;
+    }
+    return stats;
+}
 
-    return cfg;
+namespace
+{
+
+using EncodingStatsFn = int (*)(tidesdb_t*, tidesdb_encoding_stats_t*, size_t, size_t*);
+
+std::vector<EncodingStats> collectEncodingStats(tidesdb_t* db, EncodingStatsFn fn,
+                                                const std::string& context)
+{
+    std::array<tidesdb_encoding_stats_t, TDB_MAX_ENCODING_CHAINS> cStats{};
+    size_t count = 0;
+    int result = fn(db, cStats.data(), cStats.size(), &count);
+    checkResult(result, context);
+
+    std::vector<EncodingStats> stats;
+    count = std::min(count, cStats.size());
+    stats.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const tidesdb_encoding_stats_t& c = cStats[i];
+        EncodingStats entry;
+        const int ids = std::clamp(c.id_count, 0, TDB_ENCODING_PIPELINE_MAX);
+        entry.ids.assign(c.ids, c.ids + ids);
+        entry.logicalBytes = c.logical_bytes;
+        entry.storedBytes = c.stored_bytes;
+        entry.itemCount = c.item_count;
+        stats.push_back(std::move(entry));
+    }
+    return stats;
+}
+
+}  // anonymous namespace
+
+std::vector<EncodingStats> TidesDB::getKlogEncodingStats()
+{
+    return collectEncodingStats(db_, tidesdb_get_klog_encoding_stats,
+                                "failed to get klog encoding stats");
+}
+
+std::vector<EncodingStats> TidesDB::getVlogEncodingStats()
+{
+    return collectEncodingStats(db_, tidesdb_get_vlog_encoding_stats,
+                                "failed to get vlog encoding stats");
 }
 
 Config TidesDB::defaultConfig()
@@ -1089,18 +1273,16 @@ Config TidesDB::defaultConfig()
     config.maxOpenSSTables = cConfig.max_open_sstables;
     config.logToFile = cConfig.log_to_file != 0;
     config.logTruncationAt = cConfig.log_truncation_at;
-    config.maxMemoryUsage = cConfig.max_memory_usage;
-    config.unifiedMemtable = cConfig.unified_memtable != 0;
-    config.unifiedMemtableWriteBufferSize = cConfig.unified_memtable_write_buffer_size;
-    config.unifiedMemtableSkipListMaxLevel = cConfig.unified_memtable_skip_list_max_level;
-    config.unifiedMemtableSkipListProbability = cConfig.unified_memtable_skip_list_probability;
-    config.unifiedMemtableSyncMode = static_cast<SyncMode>(cConfig.unified_memtable_sync_mode);
-    config.unifiedMemtableSyncIntervalUs = cConfig.unified_memtable_sync_interval_us;
-    config.maxConcurrentFlushes = cConfig.max_concurrent_flushes;
-    config.finishCompactionsOnClose = cConfig.finish_compactions_on_close != 0;
-    config.objectStore = nullptr;
-    config.objectStoreConfig = std::nullopt;
-
+    config.memtableWriteBufferSize = cConfig.memtable_write_buffer_size;
+    config.memtableSkipListMaxLevel = cConfig.memtable_skip_list_max_level;
+    config.memtableSkipListProbability = cConfig.memtable_skip_list_probability;
+    config.memtableSyncMode = static_cast<SyncMode>(cConfig.memtable_sync_mode);
+    config.memtableSyncIntervalUs = cConfig.memtable_sync_interval_us;
+    config.valueSeparationThreshold = cConfig.value_separation_threshold;
+    config.vlogSegmentSize = cConfig.vlog_segment_size;
+    config.memtableL0QueueStallThreshold = cConfig.memtable_l0_queue_stall_threshold;
+    config.memtableIdleFlushSeconds = cConfig.memtable_idle_flush_seconds;
+    config.txnTimeoutSeconds = cConfig.txn_timeout_seconds;
     return config;
 }
 

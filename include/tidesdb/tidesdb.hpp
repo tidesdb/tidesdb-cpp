@@ -18,9 +18,11 @@
 #ifndef TIDESDB_CPP_HPP
 #define TIDESDB_CPP_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -32,16 +34,6 @@
 extern "C"
 {
 #include <tidesdb/db.h>
-
-    /**
-     * Create an S3-compatible object store connector (AWS S3, MinIO, etc.).
-     * The underlying libtidesdb must have been built with TIDESDB_WITH_S3=ON;
-     * otherwise this symbol is unresolved at link time.
-     */
-    tidesdb_objstore_t* tidesdb_objstore_s3_create(const char* endpoint, const char* bucket,
-                                                   const char* prefix, const char* access_key,
-                                                   const char* secret_key, const char* region,
-                                                   int use_ssl, int use_path_style);
 }
 
 namespace tidesdb
@@ -49,20 +41,26 @@ namespace tidesdb
 
 /**
  * @brief Compression algorithms supported by TidesDB
+ *
+ * Every algorithm is always defined, but a backend is only usable when the linked
+ * libtidesdb was built with it. Ask @ref compressionAvailable before choosing one.
  */
 enum class CompressionAlgorithm
 {
     None = TDB_COMPRESS_NONE,
-#ifndef __sun
     Snappy = TDB_COMPRESS_SNAPPY,
-#endif
     LZ4 = TDB_COMPRESS_LZ4,
     Zstd = TDB_COMPRESS_ZSTD,
     LZ4Fast = TDB_COMPRESS_LZ4_FAST
 };
 
 /**
- * @brief Sync modes for durability control
+ * @brief Write-ahead log sync modes, ordered by what an acknowledged commit survives
+ *
+ * None does nothing at commit, so a crash of the process can lose commits. Interval
+ * and Full hand the record to the operating system before returning, so only a
+ * machine crash can take it, and Full also waits for the device. A clean close
+ * loses nothing in any mode.
  */
 enum class SyncMode
 {
@@ -72,20 +70,25 @@ enum class SyncMode
 };
 
 /**
- * @brief Log levels for database logging
+ * @brief Log levels, used as the threshold a message must meet to be emitted
  */
 enum class LogLevel
 {
-    Debug = TDB_LOG_DEBUG,
+    None = TDB_LOG_NONE,
+    Trace = TDB_LOG_TRACE,
     Info = TDB_LOG_INFO,
     Warn = TDB_LOG_WARN,
-    Error = TDB_LOG_ERROR,
-    Fatal = TDB_LOG_FATAL,
-    None = TDB_LOG_NONE
+    Error = TDB_LOG_ERROR
 };
 
 /**
- * @brief Transaction isolation levels
+ * @brief Transaction isolation levels, weakest to strongest
+ *
+ * ReadUncommitted sees every version. ReadCommitted re-reads the newest committed
+ * version on every operation. RepeatableRead freezes the snapshot at begin and
+ * validates its reads and scanned ranges at commit. Snapshot freezes the snapshot
+ * and claims each written key on a first committer wins basis. Serializable does
+ * both checks.
  */
 enum class IsolationLevel
 {
@@ -94,6 +97,17 @@ enum class IsolationLevel
     RepeatableRead = TDB_ISOLATION_REPEATABLE_READ,
     Snapshot = TDB_ISOLATION_SNAPSHOT,
     Serializable = TDB_ISOLATION_SERIALIZABLE
+};
+
+/**
+ * @brief Transaction lifecycle state, for two-phase commit coordination
+ */
+enum class TxnState
+{
+    Active = TDB_TXN_STATE_ACTIVE,
+    Prepared = TDB_TXN_STATE_PREPARED,
+    Committed = TDB_TXN_STATE_COMMITTED,
+    Aborted = TDB_TXN_STATE_ABORTED
 };
 
 /**
@@ -115,12 +129,19 @@ enum class ErrorCode
     Unknown = TDB_ERR_UNKNOWN,
     Locked = TDB_ERR_LOCKED,
     Readonly = TDB_ERR_READONLY,
-    Busy = TDB_ERR_BUSY,
-    Precondition = TDB_ERR_PRECONDITION
+    TxnExpired = TDB_ERR_TXN_EXPIRED,
+    NoSpace = TDB_ERR_NO_SPACE,
+    TxnAborted = TDB_ERR_TXN_ABORTED,
+    TooOld = TDB_ERR_TOO_OLD,
+    RootExecution = TDB_ERR_ROOT_EXECUTION
 };
 
 /**
  * @brief Exception class for TidesDB errors
+ *
+ * ErrorCode::Locked is transient contention and never data loss. Retry the call that
+ * reported it. A commit or prepare that reports it has already ended its transaction,
+ * so there the whole transaction is retried.
  */
 class Exception : public std::runtime_error
 {
@@ -135,43 +156,38 @@ class Exception : public std::runtime_error
         return code_;
     }
 
+    /**
+     * @brief Whether the error reports a missing key or column family
+     */
+    [[nodiscard]] bool isNotFound() const noexcept
+    {
+        return code_ == ErrorCode::NotFound;
+    }
+
+    /**
+     * @brief Whether the error is a first committer wins conflict
+     */
+    [[nodiscard]] bool isConflict() const noexcept
+    {
+        return code_ == ErrorCode::Conflict;
+    }
+
+    /**
+     * @brief Whether the error is transient contention that is retried
+     */
+    [[nodiscard]] bool isLocked() const noexcept
+    {
+        return code_ == ErrorCode::Locked;
+    }
+
+    /**
+     * @brief The library's description of a result code
+     * @param code Any TDB_SUCCESS or TDB_ERR_* value
+     * @return The description; an unrecognised code describes itself as unknown
+     */
     [[nodiscard]] static std::string errorMessage(int code)
     {
-        switch (code)
-        {
-            case TDB_SUCCESS:
-                return "success";
-            case TDB_ERR_MEMORY:
-                return "memory allocation failed";
-            case TDB_ERR_INVALID_ARGS:
-                return "invalid arguments";
-            case TDB_ERR_NOT_FOUND:
-                return "not found";
-            case TDB_ERR_IO:
-                return "I/O error";
-            case TDB_ERR_CORRUPTION:
-                return "data corruption";
-            case TDB_ERR_EXISTS:
-                return "already exists";
-            case TDB_ERR_CONFLICT:
-                return "transaction conflict";
-            case TDB_ERR_TOO_LARGE:
-                return "key or value too large";
-            case TDB_ERR_MEMORY_LIMIT:
-                return "memory limit exceeded";
-            case TDB_ERR_INVALID_DB:
-                return "invalid database handle";
-            case TDB_ERR_LOCKED:
-                return "database is locked";
-            case TDB_ERR_READONLY:
-                return "database is read-only";
-            case TDB_ERR_BUSY:
-                return "database is busy";
-            case TDB_ERR_PRECONDITION:
-                return "precondition failed";
-            default:
-                return "unknown error";
-        }
+        return tidesdb_strerror(code);
     }
 
    private:
@@ -179,268 +195,91 @@ class Exception : public std::runtime_error
 };
 
 /**
- * @brief Initialize TidesDB with optional custom memory allocation functions
- *
- * Calling this is optional: the first @ref TidesDB open lazily initializes the
- * library with the system allocator. Call init() explicitly *before* opening any
- * database only when you need to install custom allocators (e.g. embedding inside
- * Redis or another host that owns memory). Pass nullptr for any function to keep
- * the corresponding system allocator. Must be called at most once before a
- * matching @ref finalize.
- *
- * @param mallocFn Custom malloc (or nullptr for system malloc)
- * @param callocFn Custom calloc (or nullptr for system calloc)
- * @param reallocFn Custom realloc (or nullptr for system realloc)
- * @param freeFn Custom free (or nullptr for system free)
- * @return true if this call performed initialization, false if TidesDB was
- *         already initialized (the allocators are left unchanged)
+ * @brief The library's description of an error code
+ * @param code The error code
+ * @return A static string that is never null and must not be freed
  */
-bool init(tidesdb_malloc_fn mallocFn = nullptr, tidesdb_calloc_fn callocFn = nullptr,
-          tidesdb_realloc_fn reallocFn = nullptr, tidesdb_free_fn freeFn = nullptr);
+[[nodiscard]] const char* strerror(ErrorCode code) noexcept;
 
 /**
- * @brief Finalize TidesDB and reset the allocator
- *
- * Call after all TidesDB operations are complete (all databases closed). After
- * this returns, @ref init may be called again with different allocators.
+ * @brief Whether the linked libtidesdb can compress and decompress with an algorithm
+ * @param algorithm The algorithm to query; CompressionAlgorithm::None is always available
+ * @return true if the backend was built into the library
  */
-void finalize();
+[[nodiscard]] bool compressionAvailable(CompressionAlgorithm algorithm) noexcept;
 
 /**
  * @brief Raise this process's open-file ceiling toward @p desired descriptors
  *
- * Lets a database keep more SSTables open. Must be called BEFORE opening the
- * database -- the engine sizes its open-SSTable cap to fit the ceiling at open
- * time. This is an explicit, opt-in operator action; TidesDB never raises the
- * limit itself. A failed or partial raise is non-fatal.
+ * Lets a database keep more SSTables open. Call it BEFORE opening the database: the
+ * engine lowers maxOpenSSTables at open to fit the ceiling it finds. This is an
+ * explicit, opt-in operator action; TidesDB never raises the limit itself. A failed
+ * or partial raise is non-fatal.
  *
  * @param desired Target descriptor count; <= 0 just reports the current ceiling
  * @return The open-file ceiling in effect after the attempt
  */
 long raiseOpenFileLimit(long desired);
 
-/**
- * @brief Built-in comparator function pointers
- *
- * These match the comparators TidesDB registers by name. Use the matching name
- * string in @ref ColumnFamilyConfig::comparatorName to select one for a column
- * family, or pass the function pointer directly to
- * @ref TidesDB::registerComparator when wrapping one under a different name.
- */
-namespace comparators
-{
-/** Binary byte-by-byte comparison (registered name "memcmp", the default). */
-inline const tidesdb_comparator_fn memcmp = tidesdb_comparator_memcmp;
-/** Null-terminated string comparison (registered name "lexicographic"). */
-inline const tidesdb_comparator_fn lexicographic = tidesdb_comparator_lexicographic;
-/** Unsigned 64-bit integer comparison (registered name "uint64"). */
-inline const tidesdb_comparator_fn uint64 = tidesdb_comparator_uint64;
-/** Signed 64-bit integer comparison (registered name "int64"). */
-inline const tidesdb_comparator_fn int64 = tidesdb_comparator_int64;
-/** Reverse binary comparison (registered name "reverse"). */
-inline const tidesdb_comparator_fn reverseMemcmp = tidesdb_comparator_reverse_memcmp;
-/** Case-insensitive ASCII comparison (registered name "case_insensitive"). */
-inline const tidesdb_comparator_fn caseInsensitive = tidesdb_comparator_case_insensitive;
-}  // namespace comparators
-
-/**
- * @brief Object store connector factories
- *
- * A connector returned by these factories is handed to @ref Config::objectStore.
- * Ownership transfers to the database on a successful open -- the database frees
- * the connector when it closes, so callers must not destroy it themselves. If
- * @ref TidesDB construction throws, the connector is leaked by the C library, so
- * only build a connector immediately before opening.
- */
-namespace objstore
-{
-/**
- * @brief Create a filesystem-backed object store connector
- *
- * Stores objects as files under @p rootDir mirroring the key path structure.
- * Always available. Intended for testing and local replication.
- * @param rootDir Directory to store objects in
- * @return Connector handle, or nullptr on error
- */
-inline tidesdb_objstore_t* filesystem(const std::string& rootDir)
-{
-    return tidesdb_objstore_fs_create(rootDir.c_str());
-}
-
-/**
- * @brief Create an S3-compatible connector (AWS S3, MinIO, etc.)
- *
- * The underlying libtidesdb must have been built with TIDESDB_WITH_S3=ON;
- * otherwise this symbol is unresolved at link time. Empty @p prefix or
- * @p region are forwarded as nullptr.
- *
- * @param endpoint S3 endpoint (e.g. "s3.amazonaws.com" or "minio.local:9000")
- * @param bucket Bucket name
- * @param prefix Key prefix (e.g. "production/db1/"), or empty for none
- * @param accessKey AWS access key ID
- * @param secretKey AWS secret access key
- * @param region AWS region (e.g. "us-east-1"), or empty for MinIO
- * @param useSsl true for HTTPS, false for HTTP
- * @param usePathStyle true for path-style URLs (MinIO), false for virtual-hosted (AWS)
- * @return Connector handle, or nullptr on error
- */
-inline tidesdb_objstore_t* s3(const std::string& endpoint, const std::string& bucket,
-                              const std::string& prefix, const std::string& accessKey,
-                              const std::string& secretKey, const std::string& region, bool useSsl,
-                              bool usePathStyle)
-{
-    return tidesdb_objstore_s3_create(endpoint.c_str(), bucket.c_str(),
-                                      prefix.empty() ? nullptr : prefix.c_str(), accessKey.c_str(),
-                                      secretKey.c_str(), region.empty() ? nullptr : region.c_str(),
-                                      useSsl ? 1 : 0, usePathStyle ? 1 : 0);
-}
-
-/**
- * @brief Full S3 connector configuration including TLS and multipart tuning
- *
- * The all-default values are secure (TLS verification on, no custom CA) and use
- * the library's built-in multipart sizes.
- */
-struct S3Config
-{
-    std::string endpoint;                // S3 endpoint (required)
-    std::string bucket;                  // Bucket name (required)
-    std::string prefix;                  // Key prefix, or empty for none
-    std::string accessKey;               // AWS access key ID (required)
-    std::string secretKey;               // AWS secret access key (required)
-    std::string region;                  // AWS region, or empty for the default
-    bool useSsl = true;                  // true for HTTPS, false for HTTP
-    bool usePathStyle = false;           // true for path-style URLs (MinIO)
-    std::string tlsCaPath;               // Custom CA bundle path, or empty for the system bundle
-    bool tlsInsecureSkipVerify = false;  // true disables TLS verification (test only, insecure)
-    std::size_t multipartThreshold = 0;  // Multipart upload threshold in bytes (0 = default)
-    std::size_t multipartPartSize = 0;   // Multipart chunk size in bytes (0 = default)
-};
-
-/**
- * @brief Create an S3-compatible connector from a full configuration struct
- *
- * Exposes TLS and multipart settings the positional @ref s3 overload cannot.
- * Requires a libtidesdb built with TIDESDB_WITH_S3=ON.
- * @param config Connector configuration (fields are copied; need not outlive the call)
- * @return Connector handle, or nullptr on error
- */
-inline tidesdb_objstore_t* s3(const S3Config& config)
-{
-    tidesdb_objstore_s3_config_t c{};
-    c.endpoint = config.endpoint.c_str();
-    c.bucket = config.bucket.c_str();
-    c.prefix = config.prefix.empty() ? nullptr : config.prefix.c_str();
-    c.access_key = config.accessKey.c_str();
-    c.secret_key = config.secretKey.c_str();
-    c.region = config.region.empty() ? nullptr : config.region.c_str();
-    c.use_ssl = config.useSsl ? 1 : 0;
-    c.use_path_style = config.usePathStyle ? 1 : 0;
-    c.tls_ca_path = config.tlsCaPath.empty() ? nullptr : config.tlsCaPath.c_str();
-    c.tls_insecure_skip_verify = config.tlsInsecureSkipVerify ? 1 : 0;
-    c.multipart_threshold = config.multipartThreshold;
-    c.multipart_part_size = config.multipartPartSize;
-    return tidesdb_objstore_s3_create_config(&c);
-}
-}  // namespace objstore
-
 // Forward declarations
 class TidesDB;
 class Transaction;
 class Iterator;
 
+namespace detail
+{
+struct HookRegistry;
+}  // namespace detail
+
 /**
  * @brief Configuration for a column family
+ *
+ * Every field can be changed at runtime with @ref ColumnFamily::updateRuntimeConfig,
+ * since keys are always ordered byte wise (memcmp) and SSTables stay mergeable. The
+ * memtable, write-ahead log and their sync settings are database level and live in
+ * @ref Config. The defaults below match tidesdb_default_column_family_config.
  */
 struct ColumnFamilyConfig
 {
-    std::size_t writeBufferSize = 64 * 1024 * 1024;
-    std::size_t levelSizeRatio = 10;
-    int minLevels = 5;
-    int dividingLevelOffset = 2;
-    std::size_t klogValueThreshold = 512;
-    CompressionAlgorithm compressionAlgorithm = CompressionAlgorithm::LZ4;
+    std::size_t levelSizeRatio = 10;  // Target size ratio between successive levels
+    int minLevels = 1;                // Depth the tree will not shed below
+    int dividingLevelOffset = 1;      // How far above the largest level the dividing level sits
+    bool keepValuesInline = false;    // Keep every value in the klog, ignoring
+                                      // Config::valueSeparationThreshold
+    std::size_t btreeKlogBlockSize = 4096;  // Target btree klog node size (0 = btree default)
+    std::vector<CompressionAlgorithm>
+        encodingPipeline;  // Encodings applied in order to klog nodes and separated values,
+                           // at most TDB_ENCODING_PIPELINE_MAX; empty stores data verbatim
     bool enableBloomFilter = true;
     double bloomFPR = 0.01;
-    bool enableBlockIndexes = true;
-    int indexSampleRatio = 1;
-    int blockIndexPrefixLen = 16;
-    SyncMode syncMode = SyncMode::Interval;
-    std::uint64_t syncIntervalUs = 128000;
-    std::string comparatorName;
-    std::string comparatorCtxStr;  // Context string persisted alongside comparatorName
-    int skipListMaxLevel = 12;
-    float skipListProbability = 0.25f;
-    IsolationLevel defaultIsolationLevel = IsolationLevel::ReadCommitted;
-    std::uint64_t minDiskSpace = 100 * 1024 * 1024;
-    int l1FileCountTrigger = 4;
-    int l0QueueStallThreshold = 20;
-    double tombstoneDensityTrigger = 0.0;  // Per-SSTable tombstone density above which
-                                           // compaction priority escalates (0.0 = disabled)
+    IsolationLevel defaultIsolationLevel =
+        IsolationLevel::ReadCommitted;     // Used by TidesDB::beginTransaction(ColumnFamily&)
+    int l1FileCountTrigger = 4;            // L1 SSTable count that triggers compaction
+    double tombstoneDensityTrigger = 0.5;  // Per-SSTable tombstone density above which
+                                           // compaction escalates (0.0 = disabled)
     std::uint64_t tombstoneDensityMinEntries =
-        1024;               // SSTables with fewer entries are ignored by the density trigger
-    bool useBtree = false;  // Use B+tree format for klog (default: false = block-based)
+        4096;  // SSTables with fewer entries are not judged by density (0 = no minimum)
     tidesdb_commit_hook_fn commitHookFn = nullptr;  // Optional commit hook callback (runtime-only)
-    void* commitHookCtx = nullptr;     // Optional user context for commit hook (runtime-only)
-    int objectLazyCompaction = 0;      // 1 = compact less aggressively in object store mode
-    int objectPrefetchCompaction = 1;  // 1 = download all inputs before merge
+    void* commitHookCtx = nullptr;  // Optional user context for commit hook (runtime-only)
+
+    /**
+     * @brief Compress with a single algorithm
+     * @param algorithm The algorithm; CompressionAlgorithm::None clears the pipeline
+     */
+    void setCompression(CompressionAlgorithm algorithm);
 
     /**
      * @brief Get default column family configuration from TidesDB
      */
     static ColumnFamilyConfig defaultConfig();
-
-    /**
-     * @brief Load column family configuration from an INI file
-     * @param iniFile Path to the INI file
-     * @param sectionName Section name in the INI file
-     * @return Loaded configuration
-     */
-    static ColumnFamilyConfig loadFromIni(const std::string& iniFile,
-                                          const std::string& sectionName);
-
-    /**
-     * @brief Save column family configuration to an INI file
-     * @param iniFile Path to the INI file
-     * @param sectionName Section name in the INI file
-     * @param config Configuration to save
-     */
-    static void saveToIni(const std::string& iniFile, const std::string& sectionName,
-                          const ColumnFamilyConfig& config);
-};
-
-/**
- * @brief Object store configuration for controlling cache, upload, and replication behavior
- */
-struct ObjectStoreConfig
-{
-    std::string localCachePath;  // Local directory for cached SSTable files (empty = use db_path)
-    std::size_t localCacheMaxBytes = 0;  // Max local cache size in bytes (0 = unlimited)
-    bool cacheOnRead = true;             // Cache downloaded files locally
-    bool cacheOnWrite = true;            // Keep local copy after upload
-    int maxConcurrentUploads = 4;        // Parallel upload threads
-    int maxConcurrentDownloads = 8;      // Parallel download threads
-    std::size_t multipartThreshold =
-        64 * 1024 * 1024;                             // Use multipart upload above this size (64MB)
-    std::size_t multipartPartSize = 8 * 1024 * 1024;  // Chunk size for multipart uploads (8MB)
-    bool syncManifestToObject = true;                 // Upload MANIFEST after each compaction
-    bool replicateWal = true;                         // Upload closed WAL segments for replication
-    bool walUploadSync = false;  // false = background WAL upload, true = block flush until uploaded
-    std::size_t walSyncThresholdBytes =
-        1048576;                   // Sync active WAL when it grows by this many bytes (0 = off)
-    bool walSyncOnCommit = false;  // Upload WAL after every txn commit for RPO=0
-    bool replicaMode = false;      // Enable read-only replica mode
-    std::uint64_t replicaSyncIntervalUs = 5000000;  // MANIFEST poll interval in microseconds (5s)
-    bool replicaReplayWal = true;  // Replay WAL from object store for near-real-time reads
-
-    /**
-     * @brief Get default object store configuration from TidesDB
-     */
-    static ObjectStoreConfig defaultConfig();
 };
 
 /**
  * @brief Database configuration
+ *
+ * A field left at zero is resolved to the library default for the thread counts,
+ * blockCacheSize, maxOpenSSTables, vlogSegmentSize, memtableWriteBufferSize and the
+ * skip list settings. The defaults below match tidesdb_default_config.
  */
 struct Config
 {
@@ -449,122 +288,106 @@ struct Config
     int numCompactionThreads = 2;
     LogLevel logLevel = LogLevel::Info;
     std::size_t blockCacheSize = 64 * 1024 * 1024;
-    std::size_t maxOpenSSTables = 256;
-    bool logToFile = false;
-    std::size_t logTruncationAt = 24 * 1024 * 1024;
-    std::size_t maxMemoryUsage = 0;  // Global memory limit in bytes (0 = auto)
-    bool unifiedMemtable = false;    // Enable unified memtable mode (default: per-CF memtables)
-    std::size_t unifiedMemtableWriteBufferSize =
-        0;                                         // Unified memtable write buffer size (0 = auto)
-    int unifiedMemtableSkipListMaxLevel = 0;       // Skip list max level (0 = default 12)
-    float unifiedMemtableSkipListProbability = 0;  // Skip list probability (0 = default 0.25)
-    SyncMode unifiedMemtableSyncMode = SyncMode::None;  // Sync mode for unified WAL
-    std::uint64_t unifiedMemtableSyncIntervalUs = 0;    // Sync interval for unified WAL
-    int maxConcurrentFlushes =
-        0;  // Global cap on in-flight memtable flushes across all CFs (0 = library default)
-    bool finishCompactionsOnClose =
-        false;  // false = cancel in-flight compactions at their next checkpoint for a fast
-                // shutdown (no data loss); true = let them run to completion before close returns
-    tidesdb_objstore_t* objectStore =
-        nullptr;  // Pluggable object store connector (nullptr = local only)
-    std::optional<ObjectStoreConfig>
-        objectStoreConfig;  // Object store behavior config (nullopt = defaults)
+    std::size_t maxOpenSSTables = 1024;  // Lowered at open to fit the open-file ceiling
+    bool logToFile = false;              // Log to a file named LOG inside dbPath
+    std::size_t logTruncationAt = 0;     // Truncate the log file past this size (0 = never)
+    std::size_t memtableWriteBufferSize =
+        64 * 1024 * 1024;  // Memory the shared memtable may occupy before it rotates
+    int memtableSkipListMaxLevel = 12;
+    float memtableSkipListProbability = 0.25f;
+    SyncMode memtableSyncMode = SyncMode::None;      // Durability mode for the write-ahead log
+    std::uint64_t memtableSyncIntervalUs = 1000000;  // fsync interval for SyncMode::Interval
+    std::size_t valueSeparationThreshold =
+        1024;  // Values at or above this size go to the shared value log
+    std::size_t vlogSegmentSize = 256 * 1024 * 1024;  // Value log segment size
+    int memtableL0QueueStallThreshold = 16;           // Immutable queue depth at which writes stall
+                                                      // (0 = never stall)
+    int memtableIdleFlushSeconds = 30;   // Rotate an idle memtable after this long (0 = never)
+    std::int64_t txnTimeoutSeconds = 0;  // Expire transactions active this long (0 = never)
 };
 
 /**
  * @brief Statistics for a column family
+ *
+ * The per-level vectors hold numLevels entries, indexed by level - 1.
  */
-struct Stats
+struct CfStats
 {
     int numLevels = 0;
-    std::size_t memtableSize = 0;
+    ColumnFamilyConfig config;
     std::vector<std::size_t> levelSizes;
     std::vector<int> levelNumSSTables;
-    std::optional<ColumnFamilyConfig> config;
-    std::uint64_t totalKeys = 0;
-    std::uint64_t totalDataSize = 0;
+    std::vector<std::uint64_t> levelKeyCounts;
+    std::vector<std::uint64_t> levelTombstoneCounts;
+    std::uint64_t totalKeys = 0;      // Distinct keys across every SSTable
+    std::uint64_t totalDataSize = 0;  // Sum of this family's key logs on disk
     double avgKeySize = 0.0;
     double avgValueSize = 0.0;
-    std::vector<std::uint64_t> levelKeyCounts;
-    double readAmp = 0.0;
-    double hitRate = 0.0;
-    bool useBtree = false;              // Whether column family uses B+tree format
-    std::uint64_t btreeTotalNodes = 0;  // Total B+tree nodes across all SSTables
+    double readAmp = 0.0;               // SSTables a worst-case get may probe
+    std::uint64_t btreeTotalNodes = 0;  // Total btree nodes across all SSTables
     std::uint32_t btreeMaxHeight = 0;   // Maximum tree height across all SSTables
     double btreeAvgHeight = 0.0;        // Average tree height across all SSTables
     std::uint64_t totalTombstones = 0;  // Sum of tombstone counts across all SSTables
-    double tombstoneRatio = 0.0;        // total_tombstones / total_keys (0.0 if total_keys == 0)
-    std::vector<std::uint64_t>
-        levelTombstoneCounts;    // Per-level tombstone counts (parallels levelKeyCounts)
-    double maxSstDensity = 0.0;  // Worst per-SSTable tombstone density observed (0.0 to 1.0)
+    double tombstoneRatio = 0.0;        // totalTombstones / totalKeys (0.0 if totalKeys == 0)
+    double maxSstDensity = 0.0;         // Worst per-SSTable tombstone density observed
     int maxSstDensityLevel = 0;  // 1-based level where maxSstDensity was observed (0 if none)
-    // Write-amplification counters (lifetime since open, on-disk framed bytes). Divide the
-    // write totals by userBytesWritten for this CF's write amplification. walBytesWritten is
-    // zero in unified memtable mode (the shared WAL volume is reported db-wide in
-    // DbStats::uwalBytesWritten). The *Count fields count output SSTables.
-    std::uint64_t walBytesWritten = 0;         // Framed bytes appended to this CF's WAL
-    std::uint64_t flushBytesWritten = 0;       // On-disk bytes this CF's flushes wrote to L0
+    std::uint64_t walBytesWritten = 0;         // This family's attributed share of the shared WAL
+    std::uint64_t flushBytesWritten = 0;       // On-disk bytes this CF's flushes wrote to L1
     std::uint64_t compactionBytesWritten = 0;  // On-disk bytes this CF's compactions wrote
     std::uint64_t compactionBytesRead = 0;     // On-disk bytes this CF's compactions read as input
-    std::uint64_t userBytesWritten = 0;        // Logical key+value bytes committed (WA denominator)
-    std::uint64_t flushCount = 0;              // Flushed SSTables produced by this CF
-    std::uint64_t compactionCount = 0;         // Compaction output SSTables produced by this CF
+    std::uint64_t userBytesWritten = 0;        // Logical key+value bytes committed
+    std::uint64_t compactionCount = 0;         // Compactions this CF has run
+    std::uint64_t unflushedKeyCount = 0;       // Distinct keys still only in the memtables
+    std::uint64_t filterResidentBytes = 0;     // Bloom filter routing memory outside the cache
 };
 
 /**
  * @brief Database-level statistics
+ *
+ * The memtable, value log and MVCC clock are shared by every column family, so their
+ * figures live here rather than in @ref CfStats.
  */
 struct DbStats
 {
     int numColumnFamilies = 0;
-    std::uint64_t totalMemory = 0;
-    std::uint64_t availableMemory = 0;
-    std::size_t resolvedMemoryLimit = 0;
-    int memoryPressureLevel = 0;
-    int flushPendingCount = 0;
-    std::int64_t totalMemtableBytes = 0;
-    int totalImmutableCount = 0;
+    int immutableMemtableCount = 0;  // Immutable memtables awaiting flush
+    int compactionPendingCount = 0;  // Compaction jobs queued for the worker pool
     int totalSstableCount = 0;
-    std::uint64_t totalDataSizeBytes = 0;
+    std::uint64_t totalDataSizeBytes = 0;  // Key log bytes across every CF and level
     int numOpenSstables = 0;
-    std::uint64_t globalSeq = 0;
+    std::uint64_t globalSeq = 0;       // Current MVCC clock
+    std::uint64_t minSnapshotSeq = 0;  // Oldest snapshot a live transaction holds
+    int activeTxnCount = 0;            // Live transactions at read committed and above
     std::int64_t txnMemoryBytes = 0;
-    std::size_t compactionQueueSize = 0;
-    std::size_t flushQueueSize = 0;
-    bool unifiedMemtableEnabled = false;
-    std::int64_t unifiedMemtableBytes = 0;
-    int unifiedImmutableCount = 0;
-    bool unifiedIsFlushing = false;
-    std::uint32_t unifiedNextCfIndex = 0;
-    std::uint64_t unifiedWalGeneration = 0;
-    bool objectStoreEnabled = false;
-    std::string objectStoreConnector;
-    std::size_t localCacheBytesUsed = 0;
-    std::size_t localCacheBytesMax = 0;
-    int localCacheNumFiles = 0;
-    std::uint64_t lastUploadedGeneration = 0;
-    std::size_t uploadQueueDepth = 0;
-    std::uint64_t totalUploads = 0;
-    std::uint64_t totalUploadFailures = 0;
-    bool replicaMode = false;
-    // Single-writer fencing (object-store mode). primaryEpoch is the lease epoch this primary
-    // currently holds (0 when not a primary / no lease); seenEpoch is the highest lease epoch a
-    // replica has observed. A promotion that took bumps primaryEpoch; a fenced primary sees
-    // replicaMode flip back to true.
-    std::uint64_t primaryEpoch = 0;
-    std::uint64_t seenEpoch = 0;
-    // Write-amplification counters (lifetime since open, on-disk framed bytes). uwalBytesWritten
-    // is the shared unified WAL volume (zero when unified mode is off); the remaining fields are
-    // summed across all column families. db-wide WA = (uwal + wal + flush + compaction) / user
-    // bytes. The *Count fields count output SSTables, not logical runs.
-    std::uint64_t uwalBytesWritten = 0;        // Framed bytes appended to the shared unified WAL
-    std::uint64_t walBytesWritten = 0;         // Per-CF WAL bytes summed across all CFs
-    std::uint64_t flushBytesWritten = 0;       // Flush output bytes summed across all CFs
-    std::uint64_t compactionBytesWritten = 0;  // Compaction output bytes summed across all CFs
-    std::uint64_t compactionBytesRead = 0;     // Compaction input bytes summed across all CFs
-    std::uint64_t userBytesWritten = 0;        // Logical committed bytes summed across all CFs
-    std::uint64_t flushCount = 0;              // Flushed SSTables summed across all CFs
-    std::uint64_t compactionCount = 0;         // Compaction output SSTables summed across all CFs
+    std::uint64_t txnCommits = 0;    // Commits since open, phase two included
+    std::uint64_t txnConflicts = 0;  // Commits and prepares refused with a conflict
+    std::size_t memtableBytes = 0;   // Memory the active memtable occupies
+    bool isFlushing = false;
+    std::uint32_t nextCfIndex = 0;
+    std::uint64_t walGeneration = 0;
+    std::uint64_t flushCount = 0;
+    std::uint64_t compactionCount = 0;
+    std::uint64_t flushBytesWritten = 0;
+    std::uint64_t compactionBytesWritten = 0;
+    std::uint64_t compactionBytesRead = 0;
+    std::uint64_t walBytesWritten = 0;  // Framed WAL bytes, measured at the append
+    std::uint64_t userBytesWritten = 0;
+    std::uint64_t vlogFileSize = 0;
+    std::uint64_t vlogValueCount = 0;
+    std::uint64_t vlogUsedBytes = 0;    // Uncompressed length of every indexed value
+    std::uint64_t vlogStoredBytes = 0;  // On-disk length of the same values
+    std::uint64_t vlogLiveBytes = 0;    // Value log bytes live SSTables still reference
+    std::uint64_t vlogSegmentCount = 0;
+    std::uint64_t vlogBytesWritten = 0;
+    std::uint64_t vlogDeadBytes = 0;  // Space a reclaim could recover
+    std::uint64_t vlogReclaimCalls = 0;
+    std::uint64_t vlogReclaimPasses = 0;
+    std::uint64_t vlogSegmentsRetired = 0;
+    std::uint64_t vlogSegmentsDrainable = 0;
+    std::uint64_t writesThrottled = 0;  // Commits L0 admission made dwell
+    std::uint64_t writesBlocked = 0;    // Commits L0 admission made wait for the flush queue
+    std::uint64_t writeStallUs = 0;
+    std::uint64_t writeStallCeilingHits = 0;  // Commits admitted only when the wait expired
 };
 
 /**
@@ -582,7 +405,143 @@ struct CacheStats
 };
 
 /**
- * @brief RAII wrapper for a column family
+ * @brief What one encoding chain achieved on the data it wrote
+ */
+struct EncodingStats
+{
+    std::vector<std::uint8_t> ids;   // Codec ids in the order applied; empty when verbatim
+    std::uint64_t logicalBytes = 0;  // Size before encoding
+    std::uint64_t storedBytes = 0;   // Size on disk
+    std::uint64_t itemCount = 0;     // Values for the value log, SSTables for the key logs
+
+    /**
+     * @brief Realised compression ratio, logicalBytes over storedBytes
+     * @return The ratio, or 0.0 when nothing was stored
+     */
+    [[nodiscard]] double ratio() const noexcept
+    {
+        return storedBytes == 0
+                   ? 0.0
+                   : static_cast<double>(logicalBytes) / static_cast<double>(storedBytes);
+    }
+};
+
+/**
+ * @brief Places a writer's own thread can be made to wait inside a write
+ */
+enum class StallReason
+{
+    WalAppend = TDB_STALL_WAL_APPEND,
+    RotateLock = TDB_STALL_ROTATE_LOCK,
+    RotateWork = TDB_STALL_ROTATE_WORK,
+    Admission = TDB_STALL_ADMISSION,
+    ManifestCommit = TDB_STALL_MANIFEST_COMMIT
+};
+
+/**
+ * @brief How much waiting one stall reason accounted for since the database opened
+ */
+struct StallStat
+{
+    std::uint64_t count = 0;    // How many times a thread waited here
+    std::uint64_t totalUs = 0;  // Summed wait
+    std::uint64_t maxUs = 0;    // Longest single wait
+};
+
+/**
+ * @brief Every stall reason, indexed by @ref StallReason
+ */
+struct StallStats
+{
+    std::array<StallStat, TDB_STALL_COUNT> reasons{};
+
+    [[nodiscard]] const StallStat& operator[](StallReason reason) const
+    {
+        return reasons.at(static_cast<std::size_t>(reason));
+    }
+};
+
+/**
+ * @brief Kinds of file the engine writes, so device time can be attributed
+ */
+enum class IoClass
+{
+    SSTable = TDB_IO_SSTABLE,
+    Wal = TDB_IO_WAL,
+    Vlog = TDB_IO_VLOG
+};
+
+/**
+ * @brief What one class of file asked of the device
+ */
+struct IoStat
+{
+    std::uint64_t ops = 0;      // Writes issued
+    std::uint64_t bytes = 0;    // Bytes written
+    std::uint64_t totalUs = 0;  // Summed time inside those writes
+    std::uint64_t maxUs = 0;    // Slowest single write
+};
+
+/**
+ * @brief Every I/O class, indexed by @ref IoClass
+ */
+struct IoStats
+{
+    std::array<IoStat, TDB_IO_COUNT> classes{};
+
+    [[nodiscard]] const IoStat& operator[](IoClass cls) const
+    {
+        return classes.at(static_cast<std::size_t>(cls));
+    }
+};
+
+/**
+ * @brief What a query planner needs to know about a key range
+ */
+struct RangeStats
+{
+    std::uint64_t sstablesOverlapping = 0;  // Sorted runs a scan of the range would merge
+    std::uint64_t estimatedKeys = 0;        // Live keys in the range
+    bool keysExact = false;                 // estimatedKeys was counted rather than estimated
+};
+
+/**
+ * @brief A stable short name for a stall reason
+ */
+[[nodiscard]] const char* stallReasonName(StallReason reason) noexcept;
+
+/**
+ * @brief A stable short name for an I/O class
+ */
+[[nodiscard]] const char* ioClassName(IoClass cls) noexcept;
+
+/**
+ * @brief One operation in a committed batch, passed to a @ref CommitHook
+ *
+ * The views point into engine memory and are valid only during the callback.
+ */
+struct CommitOp
+{
+    std::string_view key;       // The key, or the inclusive lower bound of a range delete
+    std::string_view value;     // Empty for a delete
+    std::string_view rangeEnd;  // Exclusive upper bound of a range or prefix delete, else empty
+    std::time_t ttl = -1;       // Absolute expiry as a Unix timestamp, -1 when it never expires
+    bool isDelete = false;      // A point, range or prefix delete
+};
+
+/**
+ * @brief A commit hook, called with a column family's whole batch after each commit
+ *
+ * Return 0 on success. A non-zero return, or an exception, is logged by the engine as
+ * a warning and does not undo the commit.
+ */
+using CommitHook = std::function<int(const std::vector<CommitOp>& ops, std::uint64_t commitSeq)>;
+
+/**
+ * @brief Handle to a column family
+ *
+ * The handle is borrowed from its @ref TidesDB and must not outlive it. Dropping or
+ * renaming the column family invalidates handles taken before the call.
  */
 class ColumnFamily
 {
@@ -594,12 +553,46 @@ class ColumnFamily
     ~ColumnFamily() = default;
 
     /**
-     * @brief Get statistics for this column family
+     * @brief The name this handle was looked up by
      */
-    [[nodiscard]] Stats getStats() const;
+    [[nodiscard]] const std::string& name() const noexcept
+    {
+        return name_;
+    }
 
     /**
-     * @brief Manually trigger compaction
+     * @brief Get statistics for this column family
+     */
+    [[nodiscard]] CfStats getStats() const;
+
+    /**
+     * @brief Estimate the number of distinct keys in this column family
+     */
+    [[nodiscard]] std::uint64_t estimateCardinality() const;
+
+    /**
+     * @brief Describe the key range [keyA, keyB) for a query planner
+     *
+     * Reports how many sorted runs a scan would merge and how many live keys the range
+     * holds, counted exactly for a narrow range and estimated from metadata otherwise.
+     * The count includes data not yet flushed.
+     *
+     * @param keyA Range start, inclusive
+     * @param keyB Range end, exclusive
+     */
+    [[nodiscard]] RangeStats rangeStats(std::string_view keyA, std::string_view keyB) const;
+
+    /**
+     * @brief rangeStats overload taking byte vector bounds
+     */
+    [[nodiscard]] RangeStats rangeStats(const std::vector<std::uint8_t>& keyA,
+                                        const std::vector<std::uint8_t>& keyB) const;
+
+    /**
+     * @brief Synchronously run one forced compaction pass
+     *
+     * Throws ErrorCode::Locked at once if a compaction already holds the family; the
+     * work asked for is then usually already under way.
      */
     void compact();
 
@@ -627,62 +620,33 @@ class ColumnFamily
                       const std::optional<std::string_view>& endKey);
 
     /**
-     * @brief Manually trigger memtable flush
-     */
-    void flushMemtable();
-
-    /**
-     * @brief Synchronously flush memtable and run aggressive compaction to completion
-     *
-     * Blocks until all flush and compaction I/O is complete. Use before backup,
-     * after bulk deletes, or during maintenance windows where a guaranteed clean
-     * on-disk state is required.
-     */
-    void purge();
-
-    /**
-     * @brief Force an immediate fsync of the active write-ahead log
-     *
-     * Useful for explicit durability control when using SyncMode::None or
-     * SyncMode::Interval. Thread-safe.
-     */
-    void syncWal();
-
-    /**
-     * @brief Check if a flush operation is in progress
-     * @return true if flushing, false otherwise
-     */
-    [[nodiscard]] bool isFlushing() const;
-
-    /**
      * @brief Check if a compaction operation is in progress
      * @return true if compacting, false otherwise
      */
     [[nodiscard]] bool isCompacting() const;
 
     /**
-     * @brief Estimate the computational cost of iterating between two keys
-     * @param keyA First key (bound of range)
-     * @param keyB Second key (bound of range)
-     * @return Estimated traversal cost (higher = more expensive, relative scalar)
-     */
-    [[nodiscard]] double rangeCost(std::string_view keyA, std::string_view keyB) const;
-
-    /**
-     * @brief Estimate the computational cost of iterating between two keys (byte vector overload)
-     * @param keyA First key (bound of range)
-     * @param keyB Second key (bound of range)
-     * @return Estimated traversal cost (higher = more expensive, relative scalar)
-     */
-    [[nodiscard]] double rangeCost(const std::vector<std::uint8_t>& keyA,
-                                   const std::vector<std::uint8_t>& keyB) const;
-
-    /**
-     * @brief Set or replace the commit hook for this column family
+     * @brief Set or replace the commit hook for this column family with a C callback
+     *
+     * The hook fires synchronously on the committing thread after every commit that
+     * touches this family, with the family's whole batch, once the commit is logged,
+     * applied and visible. Commits on different threads may call it concurrently.
+     *
      * @param fn Commit hook callback
      * @param ctx User-provided context passed to the callback
      */
     void setCommitHook(tidesdb_commit_hook_fn fn, void* ctx);
+
+    /**
+     * @brief Set or replace the commit hook for this column family
+     *
+     * Behaves as the C callback overload. The hook belongs to the column family, not to
+     * this handle, and the database keeps the callable alive until it closes. An empty
+     * function clears the hook.
+     *
+     * @param hook The callable
+     */
+    void setCommitHook(CommitHook hook);
 
     /**
      * @brief Clear (disable) the commit hook for this column family
@@ -690,9 +654,14 @@ class ColumnFamily
     void clearCommitHook();
 
     /**
-     * @brief Update runtime-safe configuration settings
-     * @param config New configuration (only runtime-safe fields are applied)
-     * @param persistToDisk If true, save changes to config.ini
+     * @brief Apply a new configuration at runtime
+     *
+     * Every field may change. The name is preserved, and the commit hook fields are
+     * ignored; use @ref setCommitHook for those.
+     *
+     * @param config New configuration
+     * @param persistToDisk If true, persist the configuration in the manifest; otherwise
+     *        it lasts until the database is reopened
      */
     void updateRuntimeConfig(const ColumnFamilyConfig& config, bool persistToDisk = true);
 
@@ -706,15 +675,27 @@ class ColumnFamily
 
    private:
     friend class TidesDB;
-    explicit ColumnFamily(tidesdb_column_family_t* cf) : cf_(cf)
+    ColumnFamily(tidesdb_t* db, tidesdb_column_family_t* cf, detail::HookRegistry* hooks,
+                 std::string name)
+        : db_(db), cf_(cf), hooks_(hooks), name_(std::move(name))
     {
     }
 
+    tidesdb_t* db_ = nullptr;
     tidesdb_column_family_t* cf_ = nullptr;
+    detail::HookRegistry* hooks_ = nullptr;
+    std::string name_;
 };
 
 /**
  * @brief RAII wrapper for an iterator
+ *
+ * Positioning calls leave the iterator invalid, rather than throwing, when there is no
+ * entry there; check valid(). Any call can throw ErrorCode::Locked, which means the
+ * position did not move and the step is retried. At RepeatableRead and Serializable an
+ * iterator records the interval it covered into its transaction's read set when it is
+ * destroyed, so destroy it before committing. An iterator may outlive its transaction,
+ * after which it reports invalid.
  */
 class Iterator
 {
@@ -741,9 +722,19 @@ class Iterator
     void seek(std::string_view key);
 
     /**
+     * @brief Seek to the first key >= target (byte vector overload)
+     */
+    void seek(const std::vector<std::uint8_t>& key);
+
+    /**
      * @brief Seek to the last key <= target
      */
     void seekForPrev(std::string_view key);
+
+    /**
+     * @brief Seek to the last key <= target (byte vector overload)
+     */
+    void seekForPrev(const std::vector<std::uint8_t>& key);
 
     /**
      * @brief Check if iterator is positioned at a valid entry
@@ -776,6 +767,12 @@ class Iterator
      */
     [[nodiscard]] std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> keyValue() const;
 
+    /**
+     * @brief Get the current entry's expiry without another lookup
+     * @return Absolute expiry as a Unix timestamp, or std::nullopt if it never expires
+     */
+    [[nodiscard]] std::optional<std::time_t> ttl() const;
+
    private:
     friend class Transaction;
     explicit Iterator(tidesdb_iter_t* iter) : iter_(iter)
@@ -786,7 +783,57 @@ class Iterator
 };
 
 /**
+ * @brief RAII wrapper for a snapshot, a named point in time that can be read again
+ *
+ * While it lives the snapshot holds the reclamation floor at its sequence, which keeps
+ * the versions it resolves to from being compacted away. Every transaction begun at it
+ * must be destroyed first. Release it as soon as the point in time is no longer wanted.
+ */
+class Snapshot
+{
+   public:
+    Snapshot(const Snapshot&) = delete;
+    Snapshot& operator=(const Snapshot&) = delete;
+    Snapshot(Snapshot&& other) noexcept;
+    Snapshot& operator=(Snapshot&& other) noexcept;
+    ~Snapshot();
+
+    /**
+     * @brief The sequence the snapshot reads at
+     */
+    [[nodiscard]] std::uint64_t seq() const noexcept;
+
+    /**
+     * @brief Get the underlying C handle (for internal use)
+     */
+    [[nodiscard]] tidesdb_snapshot_t* handle() const noexcept
+    {
+        return snapshot_;
+    }
+
+   private:
+    friend class TidesDB;
+    explicit Snapshot(tidesdb_snapshot_t* snapshot) : snapshot_(snapshot)
+    {
+    }
+
+    tidesdb_snapshot_t* snapshot_ = nullptr;
+};
+
+/**
+ * @brief Result of @ref Transaction::getLatest
+ */
+struct LatestValue
+{
+    std::optional<std::vector<std::uint8_t>> value;  // std::nullopt when the key is absent
+    std::uint64_t seq = 0;  // Sequence to pass to Transaction::setWriteBase
+};
+
+/**
  * @brief RAII wrapper for a transaction
+ *
+ * A transaction is used from one thread at a time; requestAbort() is the only call that
+ * may come from another thread. Destroying an unresolved transaction rolls it back.
  */
 class Transaction
 {
@@ -801,20 +848,21 @@ class Transaction
      * @brief Put a key-value pair
      * @param cf Column family
      * @param key Key bytes
-     * @param value Value bytes
-     * @param ttl Unix timestamp for expiration, or -1 for no expiration
+     * @param value Value bytes; may be empty, which stores the key present with no value
+     * @param ttl Lifetime in seconds from now; zero or negative never expires
      */
-    void put(ColumnFamily& cf, std::string_view key, std::string_view value, std::time_t ttl = -1);
+    void put(ColumnFamily& cf, std::string_view key, std::string_view value, std::time_t ttl = 0);
 
     /**
      * @brief Put a key-value pair (byte vector overload)
      */
     void put(ColumnFamily& cf, const std::vector<std::uint8_t>& key,
-             const std::vector<std::uint8_t>& value, std::time_t ttl = -1);
+             const std::vector<std::uint8_t>& value, std::time_t ttl = 0);
 
     /**
-     * @brief Get a value by key
-     * @return Value bytes, or empty vector if not found
+     * @brief Get a value by key at the transaction snapshot, recording the read
+     * @return Value bytes
+     * @throws Exception with ErrorCode::NotFound if the key is absent
      */
     [[nodiscard]] std::vector<std::uint8_t> get(ColumnFamily& cf, std::string_view key);
 
@@ -823,6 +871,84 @@ class Transaction
      */
     [[nodiscard]] std::vector<std::uint8_t> get(ColumnFamily& cf,
                                                 const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Get a value without recording the read for conflict detection
+     *
+     * For existence probes, such as a primary key uniqueness check, that should not
+     * make the commit conflict on the key.
+     *
+     * @throws Exception with ErrorCode::NotFound if the key is absent
+     */
+    [[nodiscard]] std::vector<std::uint8_t> getNotrack(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Get a value without recording the read (byte vector overload)
+     */
+    [[nodiscard]] std::vector<std::uint8_t> getNotrack(ColumnFamily& cf,
+                                                       const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Read the newest committed version of a key instead of the snapshot's
+     *
+     * For a caller that holds its own lock on the key. The transaction's own write is
+     * returned as in get(). Below IsolationLevel::Snapshot this is get() with a sequence
+     * of 0. An absent key is reported with an empty value rather than thrown, and the
+     * sequence is returned for it too. For a key this transaction already wrote, the
+     * sequence is the one that write is already checked from.
+     *
+     * @return The value, if any, and the sequence to pass to setWriteBase()
+     */
+    [[nodiscard]] LatestValue getLatest(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Read the newest committed version of a key (byte vector overload)
+     */
+    [[nodiscard]] LatestValue getLatest(ColumnFamily& cf, const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Check a write of @p key at commit against versions committed after @p base
+     *
+     * After writing a key from a getLatest() read, the commit validates the write
+     * against versions committed after base instead of after the snapshot. Also valid
+     * for a key every writer commits together with such a key, such as a row's index
+     * entries. The lowest base for a key is kept, it is capped at the first getLatest()
+     * of the key, and a rollback to a savepoint drops the bases noted after it. Below
+     * IsolationLevel::Snapshot this does nothing.
+     *
+     * @param base The sequence getLatest() returned
+     * @throws Exception with ErrorCode::InvalidArgs for a base above what has committed;
+     *         ErrorCode::Memory aborts the transaction
+     */
+    void setWriteBase(ColumnFamily& cf, std::string_view key, std::uint64_t base);
+
+    /**
+     * @brief setWriteBase overload taking a byte vector key
+     */
+    void setWriteBase(ColumnFamily& cf, const std::vector<std::uint8_t>& key, std::uint64_t base);
+
+    /**
+     * @brief Read a visible key's expiry, including pending writes
+     * @return Absolute expiry as a Unix timestamp, or std::nullopt if it never expires
+     * @throws Exception with ErrorCode::NotFound for a missing, deleted or expired key
+     */
+    [[nodiscard]] std::optional<std::time_t> getTtl(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Read a visible key's expiry (byte vector overload)
+     */
+    [[nodiscard]] std::optional<std::time_t> getTtl(ColumnFamily& cf,
+                                                    const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Whether a key exists at the snapshot, without recording the read
+     */
+    [[nodiscard]] bool contains(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Whether a key exists (byte vector overload)
+     */
+    [[nodiscard]] bool contains(ColumnFamily& cf, const std::vector<std::uint8_t>& key);
 
     /**
      * @brief Delete a key
@@ -837,10 +963,9 @@ class Transaction
     /**
      * @brief Single-delete a key
      *
-     * Emits a single-delete tombstone. When a single-delete meets exactly one
-     * prior put for the same key during compaction, both records are dropped.
-     * Use only when the caller guarantees at most one put precedes the delete;
-     * otherwise prefer del(). See tidesdb_txn_single_delete (TDB v9.1.0).
+     * Emits a single-delete tombstone, a promise that it supersedes at most one put,
+     * so the two can be reaped together at compaction. Use only when the caller
+     * guarantees at most one put precedes the delete; otherwise prefer del().
      */
     void singleDelete(ColumnFamily& cf, std::string_view key);
 
@@ -850,7 +975,47 @@ class Transaction
     void singleDelete(ColumnFamily& cf, const std::vector<std::uint8_t>& key);
 
     /**
+     * @brief Delete every key in [lo, hi) with one entry
+     *
+     * Deletes keys written before it as well as after it; a write to a key in the range
+     * survives when it is newer, buffered later in the same transaction or committed at
+     * a later sequence. The covered keys stay on disk until compaction rewrites the
+     * range. At IsolationLevel::Snapshot and above the commit conflicts when a key in
+     * the range was written after the snapshot. Each bound is at most
+     * TDB_MAX_RANGE_BOUND_SIZE bytes.
+     *
+     * @param lo Inclusive lower bound, must not be empty
+     * @param hi Exclusive upper bound, or std::nullopt to run to the end of the family
+     */
+    void deleteRange(ColumnFamily& cf, std::string_view lo,
+                     const std::optional<std::string_view>& hi = std::nullopt);
+
+    /**
+     * @brief deleteRange overload taking byte vector bounds
+     */
+    void deleteRange(ColumnFamily& cf, const std::vector<std::uint8_t>& lo,
+                     const std::optional<std::vector<std::uint8_t>>& hi = std::nullopt);
+
+    /**
+     * @brief Delete every key that begins with @p prefix with one entry
+     *
+     * The one-bound form of deleteRange(), with the same semantics. The prefix must not
+     * be empty and is at most TDB_MAX_RANGE_BOUND_SIZE bytes.
+     */
+    void deletePrefix(ColumnFamily& cf, std::string_view prefix);
+
+    /**
+     * @brief Delete every key under a prefix (byte vector overload)
+     */
+    void deletePrefix(ColumnFamily& cf, const std::vector<std::uint8_t>& prefix);
+
+    /**
      * @brief Commit the transaction
+     *
+     * Throws ErrorCode::Conflict when another transaction committed a conflicting write
+     * first. ErrorCode::Locked means a backup held commits past its wait bound; the
+     * transaction has then already aborted, as on a conflict, so retry the whole
+     * transaction.
      */
     void commit();
 
@@ -880,10 +1045,105 @@ class Transaction
     [[nodiscard]] Iterator newIterator(ColumnFamily& cf);
 
     /**
-     * @brief Reset a committed or aborted transaction for reuse
+     * @brief Create an iterator over the part of a column family a scan will read
+     *
+     * Leaves out the SSTables whose key range cannot meet [lower, upper], so a narrow
+     * scan costs what the band costs. The range is a promise, not a fence: results are
+     * defined only inside it, and seeking or stepping past either end may report a key
+     * that exists as absent.
+     *
+     * @param lower Range start, inclusive
+     * @param upper Range end; an exclusive end may be passed unchanged
+     */
+    [[nodiscard]] Iterator newRangeIterator(ColumnFamily& cf, std::string_view lower,
+                                            std::string_view upper);
+
+    /**
+     * @brief newRangeIterator overload taking byte vector bounds
+     */
+    [[nodiscard]] Iterator newRangeIterator(ColumnFamily& cf,
+                                            const std::vector<std::uint8_t>& lower,
+                                            const std::vector<std::uint8_t>& upper);
+
+    /**
+     * @brief Reset a transaction for reuse, discarding its buffered state
+     *
+     * Iterators still open under it are detached.
+     *
      * @param isolation New isolation level for the reset transaction
      */
     void reset(IsolationLevel isolation);
+
+    /**
+     * @brief Bound how long this transaction may stay active
+     *
+     * Overrides Config::txnTimeoutSeconds for this transaction. The deadline is measured
+     * from this call, so calling it again extends it. The next operation after the
+     * deadline aborts the transaction and throws ErrorCode::TxnExpired.
+     *
+     * @param seconds Seconds from now, or <= 0 to clear any timeout
+     */
+    void setTimeout(std::int64_t seconds);
+
+    /**
+     * @brief Ask the thread running this transaction to abort it
+     *
+     * The only call that may be made from another thread. It stores a flag; the next
+     * operation on the transaction aborts it and throws ErrorCode::TxnAborted. A
+     * prepared transaction is not affected.
+     */
+    void requestAbort() const noexcept;
+
+    /**
+     * @brief The sequence ceiling this transaction's reads filter at
+     *
+     * UINT64_MAX for ReadUncommitted, the current sequence for ReadCommitted, and the
+     * sequence frozen at begin for RepeatableRead and stronger.
+     */
+    [[nodiscard]] std::uint64_t readSnapshot() const noexcept;
+
+    /**
+     * @brief The transaction's lifecycle state
+     */
+    [[nodiscard]] TxnState state() const;
+
+    /**
+     * @brief Two-phase commit phase one
+     *
+     * Runs the same conflict checks as commit() and durably logs the batch under
+     * @p xid, leaving the writes invisible until commitPrepared() or
+     * rollbackPrepared(). ErrorCode::Locked here, like on commit(), has already aborted
+     * the transaction.
+     *
+     * @param xid Transaction id to record, must not be empty
+     */
+    void prepare(std::string_view xid);
+
+    /**
+     * @brief Two-phase commit phase one (byte vector overload)
+     */
+    void prepare(const std::vector<std::uint8_t>& xid);
+
+    /**
+     * @brief Two-phase commit phase two, committing a prepared transaction
+     *
+     * A transient failure, ErrorCode::Locked included, leaves the transaction prepared
+     * so the coordinator can retry this call.
+     */
+    void commitPrepared();
+
+    /**
+     * @brief Two-phase commit phase two, rolling back a prepared transaction
+     */
+    void rollbackPrepared();
+
+    /**
+     * @brief Get the underlying C handle (for internal use)
+     */
+    [[nodiscard]] tidesdb_txn_t* handle() const noexcept
+    {
+        return txn_;
+    }
 
    private:
     friend class TidesDB;
@@ -895,10 +1155,20 @@ class Transaction
 };
 
 /**
+ * @brief A transaction that was prepared before the last shutdown and never resolved
+ */
+struct PreparedTransaction
+{
+    std::vector<std::uint8_t> xid;  // The id the coordinator prepared it under
+    Transaction txn;                // In the prepared state; resolve it once
+};
+
+/**
  * @brief Main TidesDB database class
  *
  * This class provides a C++17 RAII wrapper around the TidesDB C API.
  * It manages the database lifecycle and provides methods for all database operations.
+ * TidesDB refuses to open as root and throws ErrorCode::RootExecution.
  */
 class TidesDB
 {
@@ -906,7 +1176,8 @@ class TidesDB
     /**
      * @brief Open a TidesDB database
      * @param config Database configuration
-     * @throws Exception on failure
+     * @throws Exception on failure; ErrorCode::Locked when another handle holds the
+     *         directory
      */
     explicit TidesDB(const Config& config);
 
@@ -917,6 +1188,8 @@ class TidesDB
 
     /**
      * @brief Close the database
+     *
+     * Every transaction, iterator and snapshot taken from it must be destroyed first.
      */
     ~TidesDB();
 
@@ -928,16 +1201,10 @@ class TidesDB
     void createColumnFamily(const std::string& name, const ColumnFamilyConfig& config);
 
     /**
-     * @brief Drop a column family by name
+     * @brief Drop a column family by name, deleting its data
      * @param name Column family name
      */
     void dropColumnFamily(const std::string& name);
-
-    /**
-     * @brief Delete a column family by handle (faster when you already hold a handle)
-     * @param cf Column family handle
-     */
-    void deleteColumnFamily(ColumnFamily& cf);
 
     /**
      * @brief Get a column family by name
@@ -966,84 +1233,131 @@ class TidesDB
     [[nodiscard]] Transaction beginTransaction(IsolationLevel isolation);
 
     /**
-     * @brief Get database-level statistics
-     * @return Aggregate statistics across the entire database instance
+     * @brief Begin a transaction at a column family's default isolation level
+     * @param cf Column family whose ColumnFamilyConfig::defaultIsolationLevel to use
      */
-    [[nodiscard]] DbStats getDbStats();
+    [[nodiscard]] Transaction beginTransaction(ColumnFamily& cf);
 
     /**
-     * @brief Get block cache statistics
-     * @return Cache statistics
+     * @brief Begin a transaction whose reads resolve as of a snapshot
+     * @param snapshot The snapshot, which must outlive the transaction
      */
-    [[nodiscard]] CacheStats getCacheStats();
+    [[nodiscard]] Transaction beginTransactionAtSnapshot(const Snapshot& snapshot);
 
     /**
-     * @brief Register a custom comparator
-     * @param name Comparator name
-     * @param fn Comparator function
-     * @param ctxStr Context string (optional)
-     * @param ctx Context pointer (optional)
+     * @brief Begin a transaction reading as of an explicit sequence
+     *
+     * Refuses rather than approximates: once a collection has run past @p seq the call
+     * throws ErrorCode::TooOld. A sequence stays readable while a snapshot or an open
+     * transaction holds the floor under it.
+     *
+     * @param seq The sequence to read at
      */
-    void registerComparator(const std::string& name, tidesdb_comparator_fn fn = nullptr,
-                            const std::string& ctxStr = "", void* ctx = nullptr);
+    [[nodiscard]] Transaction beginTransactionAtSeq(std::uint64_t seq);
 
     /**
-     * @brief Get a registered comparator
-     * @param name Comparator name
-     * @param fn Output comparator function
-     * @param ctx Output context pointer
+     * @brief Take a snapshot of the database as it stands now
      */
-    void getComparator(const std::string& name, tidesdb_comparator_fn* fn, void** ctx);
+    [[nodiscard]] Snapshot createSnapshot();
+
+    /**
+     * @brief The oldest sequence beginTransactionAtSeq() still accepts
+     *
+     * It only rises while the database is open.
+     */
+    [[nodiscard]] std::uint64_t oldestReadableSeq() const noexcept;
+
+    /**
+     * @brief List transactions prepared before the last shutdown and never resolved
+     *
+     * Resolve each with Transaction::commitPrepared() or Transaction::rollbackPrepared().
+     * The set is fixed when the database opens, so calling this again before reopening
+     * lists the same transactions, including ones already resolved. Resolve each once.
+     */
+    [[nodiscard]] std::vector<PreparedTransaction> recoverPrepared();
 
     /**
      * @brief Rename a column family
+     *
+     * The whole shared memtable is flushed first. Throws ErrorCode::Locked if the family
+     * stayed under compaction for the whole quiesce window.
+     *
      * @param oldName Current name of the column family
      * @param newName New name for the column family
      */
     void renameColumnFamily(const std::string& oldName, const std::string& newName);
 
     /**
-     * @brief Clone a column family
+     * @brief Clone a column family into a point-in-time copy
      * @param srcName Source column family name
      * @param dstName Destination column family name
      */
     void cloneColumnFamily(const std::string& srcName, const std::string& dstName);
 
     /**
-     * @brief Create a backup of the database
+     * @brief Rotate the shared memtable and flush it to SSTables
+     *
+     * Waits a bounded time for the immutable queue to drain and throws ErrorCode::Locked
+     * if it has not. The memtable is shared, so this flushes every column family.
+     */
+    void flushMemtable();
+
+    /**
+     * @brief Check if the memtable is flushing or rotating
+     */
+    [[nodiscard]] bool isFlushing() const;
+
+    /**
+     * @brief Force an fsync of the write-ahead log
+     *
+     * Useful for explicit durability control under SyncMode::None or
+     * SyncMode::Interval.
+     */
+    void syncWal();
+
+    /**
+     * @brief Write a directly openable copy of the committed database state
      * @param dir Backup directory (must be empty or non-existent)
      */
     void backup(const std::string& dir);
 
     /**
-     * @brief Create a lightweight checkpoint of the database using hard links
-     * @param dir Checkpoint directory (must be empty or non-existent)
-     */
-    void checkpoint(const std::string& dir);
-
-    /**
-     * @brief Synchronously flush and aggressively compact all column families
+     * @brief Establish a durability barrier in the live database
      *
-     * Calls purge() on each column family and then drains the global flush and
-     * compaction queues. Blocks until all work is complete. Throws on the first
-     * column family that fails.
+     * Flushes the memtable to L1, then forces the value log, write-ahead log and
+     * manifest to disk regardless of the configured sync mode.
      */
-    void purge();
+    void checkpoint();
 
     /**
-     * @brief Switch a read-only replica to primary mode
+     * @brief Get database-level statistics
      */
-    void promoteToPrimary();
+    [[nodiscard]] DbStats getDbStats();
 
     /**
-     * @brief Cancel background compaction db-wide for a fast shutdown
-     *
-     * In-flight merges bail out safely and queued compaction is skipped; flushes
-     * are unaffected so durability is preserved. Blocks (bounded) until compaction
-     * is idle. The cancellation is sticky for the session and reset on the next
-     * open -- intended to be called right before closing the database.
+     * @brief Get block cache statistics
      */
-    void cancelBackgroundWork();
+    [[nodiscard]] CacheStats getCacheStats();
+
+    /**
+     * @brief Where writers have been made to wait since the database opened
+     */
+    [[nodiscard]] StallStats getStallStats();
+
+    /**
+     * @brief What each class of file asked of the device since the database opened
+     */
+    [[nodiscard]] IoStats getIoStats();
+
+    /**
+     * @brief What each encoding chain achieved on the key logs, one entry per chain
+     */
+    [[nodiscard]] std::vector<EncodingStats> getKlogEncodingStats();
+
+    /**
+     * @brief What each encoding chain achieved on the separated values
+     */
+    [[nodiscard]] std::vector<EncodingStats> getVlogEncodingStats();
 
     /**
      * @brief Get default database configuration
@@ -1051,8 +1365,17 @@ class TidesDB
      */
     static Config defaultConfig();
 
+    /**
+     * @brief Get the underlying C handle (for internal use)
+     */
+    [[nodiscard]] tidesdb_t* handle() const noexcept
+    {
+        return db_;
+    }
+
    private:
     tidesdb_t* db_ = nullptr;
+    std::unique_ptr<detail::HookRegistry> hooks_;
 };
 
 }  // namespace tidesdb

@@ -2,21 +2,9 @@
 
 tidesdb-cpp is the official C++ binding for TidesDB.
 
-TidesDB is a fast and efficient key-value storage engine library written in C. The underlying data structure is based on a log-structured merge-tree (LSM-tree). This C++ binding provides a modern C++17 interface to TidesDB.
+TidesDB is a fast and efficient key-value storage engine library written in C. The underlying data structure is based on a log-structured merge-tree (LSM-tree). This C++17 binding wraps the TidesDB 10 API with RAII handles and exceptions. Release 2.6.0 binds TidesDB 10.3.0.
 
-## Features
-
-- MVCC with five isolation levels from READ UNCOMMITTED to SERIALIZABLE
-- Column families (isolated key-value stores with independent configuration)
-- Bidirectional iterators with forward/backward traversal and seek support
-- TTL (time to live) support with automatic key expiration
-- LZ4, LZ4 Fast, ZSTD, Snappy, or no compression
-- Bloom filters with configurable false positive rates
-- Global block CLOCK cache for hot blocks
-- Savepoints for partial transaction rollback
-- Six built-in comparators plus custom registration
-
-For C++ usage you can go to the TidesDB C++ Reference [here](https://tidesdb.com/reference/cplusplus/).
+For the C++ reference see [doc/cpp.md](doc/cpp.md) or the [TidesDB C++ Reference](https://tidesdb.com/docs/v10/bindings/cpp/reference/).
 
 ## License
 

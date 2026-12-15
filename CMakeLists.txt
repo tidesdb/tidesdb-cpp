@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(tidesdb_cpp VERSION 2.5.3 LANGUAGES CXX)
+project(tidesdb_cpp VERSION 2.6.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,14 +16,19 @@ else()
     add_compile_options(-Wall -Wextra -Wpedantic -fpermissive)
 endif()
 
-find_library(TIDESDB_LIBRARY NAMES tidesdb REQUIRED)
-
-if(WIN32)
-    find_package(zstd CONFIG REQUIRED)
-    find_package(Snappy CONFIG REQUIRED)
-    find_package(lz4 CONFIG REQUIRED)
-    find_package(PThreads4W REQUIRED)
+option(TIDESDB_CPP_WITH_SANITIZER "Build with address and undefined behaviour sanitizers" OFF)
+if(TIDESDB_CPP_WITH_SANITIZER AND NOT MSVC)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
 endif()
+
+# Point CMAKE_PREFIX_PATH (or TIDESDB_INCLUDE_DIR and TIDESDB_LIBRARY) at a TidesDB 10
+# install; its prefix is searched before the system directories.
+find_path(TIDESDB_INCLUDE_DIR NAMES tidesdb/db.h)
+if(NOT TIDESDB_INCLUDE_DIR)
+    message(FATAL_ERROR "tidesdb/db.h not found; set CMAKE_PREFIX_PATH to a TidesDB install")
+endif()
+find_library(TIDESDB_LIBRARY NAMES tidesdb REQUIRED)
 
 # Create the library
 add_library(tidesdb_cpp STATIC src/tidesdb.cpp)
@@ -34,6 +39,7 @@ target_include_directories(tidesdb_cpp
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_include_directories(tidesdb_cpp PUBLIC ${TIDESDB_INCLUDE_DIR})
 
 # Platform-specific include/link directories and libraries
 if(APPLE)
@@ -46,18 +52,19 @@ if(APPLE)
     endif()
     target_link_libraries(tidesdb_cpp PUBLIC ${TIDESDB_LIBRARY})
 elseif(WIN32)
+    # TidesDB builds as a static library on Windows, so its compression libraries are linked
+    # here too; any that TidesDB was built without are simply not found or not used.
+    set(TIDESDB_DEPENDENCIES)
+    foreach(dependency zstd lz4 snappy)
+        find_library(TIDESDB_${dependency}_LIBRARY NAMES ${dependency})
+        if(TIDESDB_${dependency}_LIBRARY)
+            list(APPEND TIDESDB_DEPENDENCIES ${TIDESDB_${dependency}_LIBRARY})
+        endif()
+    endforeach()
+    target_link_libraries(tidesdb_cpp PUBLIC ${TIDESDB_LIBRARY} ${TIDESDB_DEPENDENCIES})
     if(MINGW)
-        target_include_directories(tidesdb_cpp PUBLIC /mingw64/include)
-        target_link_directories(tidesdb_cpp PUBLIC /mingw64/lib)
+        target_link_libraries(tidesdb_cpp PUBLIC pthread)
     endif()
-    # Link TidesDB and its dependencies (static library needs explicit deps)
-    target_link_libraries(tidesdb_cpp PUBLIC
-        ${TIDESDB_LIBRARY}
-        $<IF:$<TARGET_EXISTS:zstd::libzstd_shared>,zstd::libzstd_shared,zstd::libzstd_static>
-        Snappy::snappy
-        lz4::lz4
-        PThreads4W::PThreads4W
-    )
 else()
     # Linux and other Unix
     target_link_libraries(tidesdb_cpp PUBLIC ${TIDESDB_LIBRARY})
