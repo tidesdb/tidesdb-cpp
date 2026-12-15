@@ -38,20 +38,6 @@ void checkResult(int result, const std::string& context)
 
 }  // anonymous namespace
 
-bool init(tidesdb_malloc_fn mallocFn, tidesdb_calloc_fn callocFn, tidesdb_realloc_fn reallocFn,
-          tidesdb_free_fn freeFn)
-{
-    // tidesdb_init returns 0 on success and -1 if TidesDB was already initialized.
-    // The -1 is not an error condition (it just means the allocators are unchanged),
-    // so we report it as a bool rather than throwing.
-    return tidesdb_init(mallocFn, callocFn, reallocFn, freeFn) == 0;
-}
-
-void finalize()
-{
-    tidesdb_finalize();
-}
-
 long raiseOpenFileLimit(long desired)
 {
     return tidesdb_raise_open_file_limit(desired);
@@ -76,8 +62,6 @@ ColumnFamilyConfig ColumnFamilyConfig::defaultConfig()
     config.blockIndexPrefixLen = cConfig.block_index_prefix_len;
     config.syncMode = static_cast<SyncMode>(cConfig.sync_mode);
     config.syncIntervalUs = cConfig.sync_interval_us;
-    config.comparatorName = cConfig.comparator_name;
-    config.comparatorCtxStr = cConfig.comparator_ctx_str;
     config.skipListMaxLevel = cConfig.skip_list_max_level;
     config.skipListProbability = cConfig.skip_list_probability;
     config.defaultIsolationLevel = static_cast<IsolationLevel>(cConfig.default_isolation_level);
@@ -87,102 +71,8 @@ ColumnFamilyConfig ColumnFamilyConfig::defaultConfig()
     config.tombstoneDensityTrigger = cConfig.tombstone_density_trigger;
     config.tombstoneDensityMinEntries = cConfig.tombstone_density_min_entries;
     config.useBtree = cConfig.use_btree != 0;
-    config.objectLazyCompaction = cConfig.object_lazy_compaction;
-    config.objectPrefetchCompaction = cConfig.object_prefetch_compaction;
 
     return config;
-}
-
-ColumnFamilyConfig ColumnFamilyConfig::loadFromIni(const std::string& iniFile,
-                                                   const std::string& sectionName)
-{
-    tidesdb_column_family_config_t cConfig;
-    int result = tidesdb_cf_config_load_from_ini(iniFile.c_str(), sectionName.c_str(), &cConfig);
-    checkResult(result, "failed to load config from INI");
-
-    ColumnFamilyConfig config;
-    config.writeBufferSize = cConfig.write_buffer_size;
-    config.levelSizeRatio = cConfig.level_size_ratio;
-    config.minLevels = cConfig.min_levels;
-    config.dividingLevelOffset = cConfig.dividing_level_offset;
-    config.klogValueThreshold = cConfig.klog_value_threshold;
-    config.compressionAlgorithm =
-        static_cast<CompressionAlgorithm>(static_cast<int>(cConfig.compression_algorithm));
-    config.enableBloomFilter = cConfig.enable_bloom_filter != 0;
-    config.bloomFPR = cConfig.bloom_fpr;
-    config.enableBlockIndexes = cConfig.enable_block_indexes != 0;
-    config.indexSampleRatio = cConfig.index_sample_ratio;
-    config.blockIndexPrefixLen = cConfig.block_index_prefix_len;
-    config.syncMode = static_cast<SyncMode>(cConfig.sync_mode);
-    config.syncIntervalUs = cConfig.sync_interval_us;
-    config.comparatorName = cConfig.comparator_name;
-    config.comparatorCtxStr = cConfig.comparator_ctx_str;
-    config.skipListMaxLevel = cConfig.skip_list_max_level;
-    config.skipListProbability = cConfig.skip_list_probability;
-    config.defaultIsolationLevel = static_cast<IsolationLevel>(cConfig.default_isolation_level);
-    config.minDiskSpace = cConfig.min_disk_space;
-    config.l1FileCountTrigger = cConfig.l1_file_count_trigger;
-    config.l0QueueStallThreshold = cConfig.l0_queue_stall_threshold;
-    config.tombstoneDensityTrigger = cConfig.tombstone_density_trigger;
-    config.tombstoneDensityMinEntries = cConfig.tombstone_density_min_entries;
-    config.useBtree = cConfig.use_btree != 0;
-    config.objectLazyCompaction = cConfig.object_lazy_compaction;
-    config.objectPrefetchCompaction = cConfig.object_prefetch_compaction;
-
-    return config;
-}
-
-void ColumnFamilyConfig::saveToIni(const std::string& iniFile, const std::string& sectionName,
-                                   const ColumnFamilyConfig& config)
-{
-    tidesdb_column_family_config_t cConfig;
-    cConfig.write_buffer_size = config.writeBufferSize;
-    cConfig.level_size_ratio = config.levelSizeRatio;
-    cConfig.min_levels = config.minLevels;
-    cConfig.dividing_level_offset = config.dividingLevelOffset;
-    cConfig.klog_value_threshold = config.klogValueThreshold;
-    cConfig.compression_algorithm =
-        static_cast<::compression_algorithm>(config.compressionAlgorithm);
-    cConfig.enable_bloom_filter = config.enableBloomFilter ? 1 : 0;
-    cConfig.bloom_fpr = config.bloomFPR;
-    cConfig.enable_block_indexes = config.enableBlockIndexes ? 1 : 0;
-    cConfig.index_sample_ratio = config.indexSampleRatio;
-    cConfig.block_index_prefix_len = config.blockIndexPrefixLen;
-    cConfig.sync_mode = static_cast<int>(config.syncMode);
-    cConfig.sync_interval_us = config.syncIntervalUs;
-    cConfig.skip_list_max_level = config.skipListMaxLevel;
-    cConfig.skip_list_probability = config.skipListProbability;
-    cConfig.default_isolation_level =
-        static_cast<tidesdb_isolation_level_t>(config.defaultIsolationLevel);
-    cConfig.min_disk_space = config.minDiskSpace;
-    cConfig.l1_file_count_trigger = config.l1FileCountTrigger;
-    cConfig.l0_queue_stall_threshold = config.l0QueueStallThreshold;
-    cConfig.tombstone_density_trigger = config.tombstoneDensityTrigger;
-    cConfig.tombstone_density_min_entries = config.tombstoneDensityMinEntries;
-    cConfig.use_btree = config.useBtree ? 1 : 0;
-    cConfig.object_target_file_size = 0; /* retired, reserved in C for ABI compatibility */
-    cConfig.object_lazy_compaction = config.objectLazyCompaction;
-    cConfig.object_prefetch_compaction = config.objectPrefetchCompaction;
-
-    std::memset(cConfig.comparator_name, 0, TDB_MAX_COMPARATOR_NAME);
-    if (!config.comparatorName.empty())
-    {
-        std::strncpy(cConfig.comparator_name, config.comparatorName.c_str(),
-                     TDB_MAX_COMPARATOR_NAME - 1);
-    }
-    std::memset(cConfig.comparator_ctx_str, 0, TDB_MAX_COMPARATOR_CTX);
-    if (!config.comparatorCtxStr.empty())
-    {
-        std::strncpy(cConfig.comparator_ctx_str, config.comparatorCtxStr.c_str(),
-                     TDB_MAX_COMPARATOR_CTX - 1);
-    }
-    cConfig.comparator_fn_cached = nullptr;
-    cConfig.comparator_ctx_cached = nullptr;
-    cConfig.commit_hook_fn = nullptr;
-    cConfig.commit_hook_ctx = nullptr;
-
-    int result = tidesdb_cf_config_save_to_ini(iniFile.c_str(), sectionName.c_str(), &cConfig);
-    checkResult(result, "failed to save config to INI");
 }
 
 ColumnFamily::ColumnFamily(ColumnFamily&& other) noexcept : cf_(other.cf_)
@@ -290,8 +180,6 @@ Stats ColumnFamily::getStats() const
         cfConfig.blockIndexPrefixLen = cStats->config->block_index_prefix_len;
         cfConfig.syncMode = static_cast<SyncMode>(cStats->config->sync_mode);
         cfConfig.syncIntervalUs = cStats->config->sync_interval_us;
-        cfConfig.comparatorName = cStats->config->comparator_name;
-        cfConfig.comparatorCtxStr = cStats->config->comparator_ctx_str;
         cfConfig.skipListMaxLevel = cStats->config->skip_list_max_level;
         cfConfig.skipListProbability = cStats->config->skip_list_probability;
         cfConfig.defaultIsolationLevel =
@@ -302,8 +190,6 @@ Stats ColumnFamily::getStats() const
         cfConfig.tombstoneDensityTrigger = cStats->config->tombstone_density_trigger;
         cfConfig.tombstoneDensityMinEntries = cStats->config->tombstone_density_min_entries;
         cfConfig.useBtree = cStats->config->use_btree != 0;
-        cfConfig.objectLazyCompaction = cStats->config->object_lazy_compaction;
-        cfConfig.objectPrefetchCompaction = cStats->config->object_prefetch_compaction;
         stats.config = cfConfig;
     }
 
@@ -369,12 +255,6 @@ void ColumnFamily::flushMemtable()
     checkResult(result, "failed to flush memtable");
 }
 
-void ColumnFamily::purge()
-{
-    int result = tidesdb_purge_cf(cf_);
-    checkResult(result, "failed to purge column family");
-}
-
 void ColumnFamily::syncWal()
 {
     int result = tidesdb_sync_wal(cf_);
@@ -389,25 +269,6 @@ bool ColumnFamily::isFlushing() const
 bool ColumnFamily::isCompacting() const
 {
     return tidesdb_is_compacting(cf_) != 0;
-}
-
-double ColumnFamily::rangeCost(std::string_view keyA, std::string_view keyB) const
-{
-    double cost = 0.0;
-    int result =
-        tidesdb_range_cost(cf_, reinterpret_cast<const uint8_t*>(keyA.data()), keyA.size(),
-                           reinterpret_cast<const uint8_t*>(keyB.data()), keyB.size(), &cost);
-    checkResult(result, "failed to estimate range cost");
-    return cost;
-}
-
-double ColumnFamily::rangeCost(const std::vector<std::uint8_t>& keyA,
-                               const std::vector<std::uint8_t>& keyB) const
-{
-    double cost = 0.0;
-    int result = tidesdb_range_cost(cf_, keyA.data(), keyA.size(), keyB.data(), keyB.size(), &cost);
-    checkResult(result, "failed to estimate range cost");
-    return cost;
 }
 
 void ColumnFamily::setCommitHook(tidesdb_commit_hook_fn fn, void* ctx)
@@ -449,24 +310,7 @@ void ColumnFamily::updateRuntimeConfig(const ColumnFamilyConfig& config, bool pe
     cConfig.tombstone_density_trigger = config.tombstoneDensityTrigger;
     cConfig.tombstone_density_min_entries = config.tombstoneDensityMinEntries;
     cConfig.use_btree = config.useBtree ? 1 : 0;
-    cConfig.object_target_file_size = 0; /* retired, reserved in C for ABI compatibility */
-    cConfig.object_lazy_compaction = config.objectLazyCompaction;
-    cConfig.object_prefetch_compaction = config.objectPrefetchCompaction;
 
-    std::memset(cConfig.comparator_name, 0, TDB_MAX_COMPARATOR_NAME);
-    if (!config.comparatorName.empty())
-    {
-        std::strncpy(cConfig.comparator_name, config.comparatorName.c_str(),
-                     TDB_MAX_COMPARATOR_NAME - 1);
-    }
-    std::memset(cConfig.comparator_ctx_str, 0, TDB_MAX_COMPARATOR_CTX);
-    if (!config.comparatorCtxStr.empty())
-    {
-        std::strncpy(cConfig.comparator_ctx_str, config.comparatorCtxStr.c_str(),
-                     TDB_MAX_COMPARATOR_CTX - 1);
-    }
-    cConfig.comparator_fn_cached = nullptr;
-    cConfig.comparator_ctx_cached = nullptr;
     cConfig.commit_hook_fn = nullptr;
     cConfig.commit_hook_ctx = nullptr;
 
@@ -750,34 +594,6 @@ TidesDB::TidesDB(const Config& config)
     cConfig.unified_memtable_sync_interval_us = config.unifiedMemtableSyncIntervalUs;
     cConfig.max_concurrent_flushes = config.maxConcurrentFlushes;
     cConfig.finish_compactions_on_close = config.finishCompactionsOnClose ? 1 : 0;
-    cConfig.object_store = config.objectStore;
-
-    tidesdb_objstore_config_t osCfg;
-    if (config.objectStoreConfig.has_value())
-    {
-        const auto& os = config.objectStoreConfig.value();
-        osCfg.local_cache_path = os.localCachePath.empty() ? nullptr : os.localCachePath.c_str();
-        osCfg.local_cache_max_bytes = os.localCacheMaxBytes;
-        osCfg.cache_on_read = os.cacheOnRead ? 1 : 0;
-        osCfg.cache_on_write = os.cacheOnWrite ? 1 : 0;
-        osCfg.max_concurrent_uploads = os.maxConcurrentUploads;
-        osCfg.max_concurrent_downloads = os.maxConcurrentDownloads;
-        osCfg.multipart_threshold = os.multipartThreshold;
-        osCfg.multipart_part_size = os.multipartPartSize;
-        osCfg.sync_manifest_to_object = os.syncManifestToObject ? 1 : 0;
-        osCfg.replicate_wal = os.replicateWal ? 1 : 0;
-        osCfg.wal_upload_sync = os.walUploadSync ? 1 : 0;
-        osCfg.wal_sync_threshold_bytes = os.walSyncThresholdBytes;
-        osCfg.wal_sync_on_commit = os.walSyncOnCommit ? 1 : 0;
-        osCfg.replica_mode = os.replicaMode ? 1 : 0;
-        osCfg.replica_sync_interval_us = os.replicaSyncIntervalUs;
-        osCfg.replica_replay_wal = os.replicaReplayWal ? 1 : 0;
-        cConfig.object_store_config = &osCfg;
-    }
-    else
-    {
-        cConfig.object_store_config = nullptr;
-    }
 
     int result = tidesdb_open(&cConfig, &db_);
     checkResult(result, "failed to open database");
@@ -838,24 +654,7 @@ void TidesDB::createColumnFamily(const std::string& name, const ColumnFamilyConf
     cConfig.tombstone_density_trigger = config.tombstoneDensityTrigger;
     cConfig.tombstone_density_min_entries = config.tombstoneDensityMinEntries;
     cConfig.use_btree = config.useBtree ? 1 : 0;
-    cConfig.object_target_file_size = 0; /* retired, reserved in C for ABI compatibility */
-    cConfig.object_lazy_compaction = config.objectLazyCompaction;
-    cConfig.object_prefetch_compaction = config.objectPrefetchCompaction;
 
-    std::memset(cConfig.comparator_name, 0, TDB_MAX_COMPARATOR_NAME);
-    if (!config.comparatorName.empty())
-    {
-        std::strncpy(cConfig.comparator_name, config.comparatorName.c_str(),
-                     TDB_MAX_COMPARATOR_NAME - 1);
-    }
-    std::memset(cConfig.comparator_ctx_str, 0, TDB_MAX_COMPARATOR_CTX);
-    if (!config.comparatorCtxStr.empty())
-    {
-        std::strncpy(cConfig.comparator_ctx_str, config.comparatorCtxStr.c_str(),
-                     TDB_MAX_COMPARATOR_CTX - 1);
-    }
-    cConfig.comparator_fn_cached = nullptr;
-    cConfig.comparator_ctx_cached = nullptr;
     cConfig.commit_hook_fn = config.commitHookFn;
     cConfig.commit_hook_ctx = config.commitHookCtx;
 
@@ -867,13 +666,6 @@ void TidesDB::dropColumnFamily(const std::string& name)
 {
     int result = tidesdb_drop_column_family(db_, name.c_str());
     checkResult(result, "failed to drop column family");
-}
-
-void TidesDB::deleteColumnFamily(ColumnFamily& cf)
-{
-    int result = tidesdb_delete_column_family(db_, cf.handle());
-    checkResult(result, "failed to delete column family");
-    cf.cf_ = nullptr;
 }
 
 ColumnFamily TidesDB::getColumnFamily(const std::string& name)
@@ -952,18 +744,6 @@ DbStats TidesDB::getDbStats()
     stats.unifiedIsFlushing = cStats.unified_is_flushing != 0;
     stats.unifiedNextCfIndex = cStats.unified_next_cf_index;
     stats.unifiedWalGeneration = cStats.unified_wal_generation;
-    stats.objectStoreEnabled = cStats.object_store_enabled != 0;
-    stats.objectStoreConnector = cStats.object_store_connector ? cStats.object_store_connector : "";
-    stats.localCacheBytesUsed = cStats.local_cache_bytes_used;
-    stats.localCacheBytesMax = cStats.local_cache_bytes_max;
-    stats.localCacheNumFiles = cStats.local_cache_num_files;
-    stats.lastUploadedGeneration = cStats.last_uploaded_generation;
-    stats.uploadQueueDepth = cStats.upload_queue_depth;
-    stats.totalUploads = cStats.total_uploads;
-    stats.totalUploadFailures = cStats.total_upload_failures;
-    stats.replicaMode = cStats.replica_mode != 0;
-    stats.primaryEpoch = cStats.primary_epoch;
-    stats.seenEpoch = cStats.seen_epoch;
 
     stats.uwalBytesWritten = cStats.uwal_bytes_written;
     stats.walBytesWritten = cStats.wal_bytes_written;
@@ -995,20 +775,6 @@ CacheStats TidesDB::getCacheStats()
     return stats;
 }
 
-void TidesDB::registerComparator(const std::string& name, tidesdb_comparator_fn fn,
-                                 const std::string& ctxStr, void* ctx)
-{
-    const char* ctxStrPtr = ctxStr.empty() ? nullptr : ctxStr.c_str();
-    int result = tidesdb_register_comparator(db_, name.c_str(), fn, ctxStrPtr, ctx);
-    checkResult(result, "failed to register comparator");
-}
-
-void TidesDB::getComparator(const std::string& name, tidesdb_comparator_fn* fn, void** ctx)
-{
-    int result = tidesdb_get_comparator(db_, name.c_str(), fn, ctx);
-    checkResult(result, "failed to get comparator");
-}
-
 void TidesDB::renameColumnFamily(const std::string& oldName, const std::string& newName)
 {
     int result = tidesdb_rename_column_family(db_, oldName.c_str(), newName.c_str());
@@ -1033,49 +799,6 @@ void TidesDB::checkpoint(const std::string& dir)
     checkResult(result, "failed to create checkpoint");
 }
 
-void TidesDB::purge()
-{
-    int result = tidesdb_purge(db_);
-    checkResult(result, "failed to purge database");
-}
-
-void TidesDB::promoteToPrimary()
-{
-    int result = tidesdb_promote_to_primary(db_);
-    checkResult(result, "failed to promote to primary");
-}
-
-void TidesDB::cancelBackgroundWork()
-{
-    int result = tidesdb_cancel_background_work(db_);
-    checkResult(result, "failed to cancel background work");
-}
-
-ObjectStoreConfig ObjectStoreConfig::defaultConfig()
-{
-    tidesdb_objstore_config_t cCfg = tidesdb_objstore_default_config();
-
-    ObjectStoreConfig cfg;
-    cfg.localCachePath = cCfg.local_cache_path ? cCfg.local_cache_path : "";
-    cfg.localCacheMaxBytes = cCfg.local_cache_max_bytes;
-    cfg.cacheOnRead = cCfg.cache_on_read != 0;
-    cfg.cacheOnWrite = cCfg.cache_on_write != 0;
-    cfg.maxConcurrentUploads = cCfg.max_concurrent_uploads;
-    cfg.maxConcurrentDownloads = cCfg.max_concurrent_downloads;
-    cfg.multipartThreshold = cCfg.multipart_threshold;
-    cfg.multipartPartSize = cCfg.multipart_part_size;
-    cfg.syncManifestToObject = cCfg.sync_manifest_to_object != 0;
-    cfg.replicateWal = cCfg.replicate_wal != 0;
-    cfg.walUploadSync = cCfg.wal_upload_sync != 0;
-    cfg.walSyncThresholdBytes = cCfg.wal_sync_threshold_bytes;
-    cfg.walSyncOnCommit = cCfg.wal_sync_on_commit != 0;
-    cfg.replicaMode = cCfg.replica_mode != 0;
-    cfg.replicaSyncIntervalUs = cCfg.replica_sync_interval_us;
-    cfg.replicaReplayWal = cCfg.replica_replay_wal != 0;
-
-    return cfg;
-}
-
 Config TidesDB::defaultConfig()
 {
     tidesdb_config_t cConfig = tidesdb_default_config();
@@ -1098,8 +821,6 @@ Config TidesDB::defaultConfig()
     config.unifiedMemtableSyncIntervalUs = cConfig.unified_memtable_sync_interval_us;
     config.maxConcurrentFlushes = cConfig.max_concurrent_flushes;
     config.finishCompactionsOnClose = cConfig.finish_compactions_on_close != 0;
-    config.objectStore = nullptr;
-    config.objectStoreConfig = std::nullopt;
 
     return config;
 }
