@@ -16,6 +16,12 @@ else()
     add_compile_options(-Wall -Wextra -Wpedantic -fpermissive)
 endif()
 
+# Point CMAKE_PREFIX_PATH (or TIDESDB_INCLUDE_DIR and TIDESDB_LIBRARY) at a TidesDB 10
+# install; its prefix is searched before the system directories.
+find_path(TIDESDB_INCLUDE_DIR NAMES tidesdb/db.h)
+if(NOT TIDESDB_INCLUDE_DIR)
+    message(FATAL_ERROR "tidesdb/db.h not found; set CMAKE_PREFIX_PATH to a TidesDB install")
+endif()
 find_library(TIDESDB_LIBRARY NAMES tidesdb REQUIRED)
 
 if(WIN32)
@@ -34,6 +40,7 @@ target_include_directories(tidesdb_cpp
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
 )
+target_include_directories(tidesdb_cpp PUBLIC ${TIDESDB_INCLUDE_DIR})
 
 # Platform-specific include/link directories and libraries
 if(APPLE)
