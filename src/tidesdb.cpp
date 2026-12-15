@@ -55,6 +55,27 @@ const uint8_t* bytes(std::string_view data)
     return reinterpret_cast<const uint8_t*>(data.data());
 }
 
+// Copy a buffer the library allocated into a vector and free it.
+std::vector<std::uint8_t> takeBuffer(uint8_t* data, size_t size)
+{
+    std::vector<std::uint8_t> out;
+    if (data != nullptr)
+    {
+        out.assign(data, data + size);
+        tidesdb_free(data);
+    }
+    return out;
+}
+
+std::optional<std::time_t> ttlFromC(std::time_t ttl)
+{
+    if (ttl < 0)
+    {
+        return std::nullopt;
+    }
+    return ttl;
+}
+
 tidesdb_column_family_config_t toCConfig(const ColumnFamilyConfig& config)
 {
     tidesdb_column_family_config_t cConfig = tidesdb_default_column_family_config();
@@ -298,6 +319,319 @@ void ColumnFamily::updateRuntimeConfig(const ColumnFamilyConfig& config, bool pe
     checkResult(result, "failed to update runtime config");
 }
 
+Snapshot::Snapshot(Snapshot&& other) noexcept : snapshot_(other.snapshot_)
+{
+    other.snapshot_ = nullptr;
+}
+
+Snapshot& Snapshot::operator=(Snapshot&& other) noexcept
+{
+    if (this != &other)
+    {
+        tidesdb_snapshot_release(snapshot_);
+        snapshot_ = other.snapshot_;
+        other.snapshot_ = nullptr;
+    }
+    return *this;
+}
+
+Snapshot::~Snapshot()
+{
+    tidesdb_snapshot_release(snapshot_);
+    snapshot_ = nullptr;
+}
+
+std::uint64_t Snapshot::seq() const noexcept
+{
+    return tidesdb_snapshot_seq(snapshot_);
+}
+
+Transaction::Transaction(Transaction&& other) noexcept : txn_(other.txn_)
+{
+    other.txn_ = nullptr;
+}
+
+Transaction& Transaction::operator=(Transaction&& other) noexcept
+{
+    if (this != &other)
+    {
+        if (txn_ != nullptr)
+        {
+            tidesdb_txn_free(txn_);
+        }
+        txn_ = other.txn_;
+        other.txn_ = nullptr;
+    }
+    return *this;
+}
+
+Transaction::~Transaction()
+{
+    if (txn_ != nullptr)
+    {
+        tidesdb_txn_free(txn_);
+        txn_ = nullptr;
+    }
+}
+
+namespace
+{
+
+std::string_view view(const std::vector<std::uint8_t>& data)
+{
+    return std::string_view(reinterpret_cast<const char*>(data.data()), data.size());
+}
+
+}  // anonymous namespace
+
+void Transaction::put(ColumnFamily& cf, std::string_view key, std::string_view value,
+                      std::time_t ttl)
+{
+    int result =
+        tidesdb_txn_put(txn_, cf.handle(), bytes(key), key.size(), bytes(value), value.size(), ttl);
+    checkResult(result, "failed to put key-value pair");
+}
+
+void Transaction::put(ColumnFamily& cf, const std::vector<std::uint8_t>& key,
+                      const std::vector<std::uint8_t>& value, std::time_t ttl)
+{
+    put(cf, view(key), view(value), ttl);
+}
+
+std::vector<std::uint8_t> Transaction::get(ColumnFamily& cf, std::string_view key)
+{
+    uint8_t* valueData = nullptr;
+    size_t valueSize = 0;
+
+    int result = tidesdb_txn_get(txn_, cf.handle(), bytes(key), key.size(), &valueData, &valueSize);
+    checkResult(result, "failed to get value");
+    return takeBuffer(valueData, valueSize);
+}
+
+std::vector<std::uint8_t> Transaction::get(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
+{
+    return get(cf, view(key));
+}
+
+std::vector<std::uint8_t> Transaction::getNotrack(ColumnFamily& cf, std::string_view key)
+{
+    uint8_t* valueData = nullptr;
+    size_t valueSize = 0;
+
+    int result =
+        tidesdb_txn_get_notrack(txn_, cf.handle(), bytes(key), key.size(), &valueData, &valueSize);
+    checkResult(result, "failed to get value without tracking");
+    return takeBuffer(valueData, valueSize);
+}
+
+std::vector<std::uint8_t> Transaction::getNotrack(ColumnFamily& cf,
+                                                  const std::vector<std::uint8_t>& key)
+{
+    return getNotrack(cf, view(key));
+}
+
+LatestValue Transaction::getLatest(ColumnFamily& cf, std::string_view key)
+{
+    uint8_t* valueData = nullptr;
+    size_t valueSize = 0;
+    std::uint64_t seq = 0;
+
+    int result = tidesdb_txn_get_latest(txn_, cf.handle(), bytes(key), key.size(), &valueData,
+                                        &valueSize, &seq);
+    LatestValue latest;
+    latest.seq = seq;
+    if (result == TDB_ERR_NOT_FOUND)
+    {
+        return latest;
+    }
+    checkResult(result, "failed to get latest value");
+    latest.value = takeBuffer(valueData, valueSize);
+    return latest;
+}
+
+LatestValue Transaction::getLatest(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
+{
+    return getLatest(cf, view(key));
+}
+
+void Transaction::setWriteBase(ColumnFamily& cf, std::string_view key, std::uint64_t base)
+{
+    int result = tidesdb_txn_set_write_base(txn_, cf.handle(), bytes(key), key.size(), base);
+    checkResult(result, "failed to set write base");
+}
+
+void Transaction::setWriteBase(ColumnFamily& cf, const std::vector<std::uint8_t>& key,
+                               std::uint64_t base)
+{
+    setWriteBase(cf, view(key), base);
+}
+
+std::optional<std::time_t> Transaction::getTtl(ColumnFamily& cf, std::string_view key)
+{
+    std::time_t ttl = -1;
+    int result = tidesdb_txn_get_ttl(txn_, cf.handle(), bytes(key), key.size(), &ttl);
+    checkResult(result, "failed to get ttl");
+    return ttlFromC(ttl);
+}
+
+std::optional<std::time_t> Transaction::getTtl(ColumnFamily& cf,
+                                               const std::vector<std::uint8_t>& key)
+{
+    return getTtl(cf, view(key));
+}
+
+bool Transaction::contains(ColumnFamily& cf, std::string_view key)
+{
+    int result = tidesdb_txn_contains(txn_, cf.handle(), bytes(key), key.size());
+    if (result == TDB_ERR_NOT_FOUND)
+    {
+        return false;
+    }
+    checkResult(result, "failed to check key");
+    return true;
+}
+
+bool Transaction::contains(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
+{
+    return contains(cf, view(key));
+}
+
+void Transaction::del(ColumnFamily& cf, std::string_view key)
+{
+    int result = tidesdb_txn_delete(txn_, cf.handle(), bytes(key), key.size());
+    checkResult(result, "failed to delete key");
+}
+
+void Transaction::del(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
+{
+    del(cf, view(key));
+}
+
+void Transaction::singleDelete(ColumnFamily& cf, std::string_view key)
+{
+    int result = tidesdb_txn_single_delete(txn_, cf.handle(), bytes(key), key.size());
+    checkResult(result, "failed to single-delete key");
+}
+
+void Transaction::singleDelete(ColumnFamily& cf, const std::vector<std::uint8_t>& key)
+{
+    singleDelete(cf, view(key));
+}
+
+void Transaction::deleteRange(ColumnFamily& cf, std::string_view lo,
+                              const std::optional<std::string_view>& hi)
+{
+    const uint8_t* hiPtr = hi.has_value() ? bytes(*hi) : nullptr;
+    const size_t hiSize = hi.has_value() ? hi->size() : 0;
+    int result = tidesdb_txn_delete_range(txn_, cf.handle(), bytes(lo), lo.size(), hiPtr, hiSize);
+    checkResult(result, "failed to delete range");
+}
+
+void Transaction::deleteRange(ColumnFamily& cf, const std::vector<std::uint8_t>& lo,
+                              const std::optional<std::vector<std::uint8_t>>& hi)
+{
+    std::optional<std::string_view> hiView;
+    if (hi.has_value())
+    {
+        hiView = view(*hi);
+    }
+    deleteRange(cf, view(lo), hiView);
+}
+
+void Transaction::deletePrefix(ColumnFamily& cf, std::string_view prefix)
+{
+    int result = tidesdb_txn_delete_prefix(txn_, cf.handle(), bytes(prefix), prefix.size());
+    checkResult(result, "failed to delete prefix");
+}
+
+void Transaction::deletePrefix(ColumnFamily& cf, const std::vector<std::uint8_t>& prefix)
+{
+    deletePrefix(cf, view(prefix));
+}
+
+void Transaction::commit()
+{
+    int result = tidesdb_txn_commit(txn_);
+    checkResult(result, "failed to commit transaction");
+}
+
+void Transaction::rollback()
+{
+    int result = tidesdb_txn_rollback(txn_);
+    checkResult(result, "failed to rollback transaction");
+}
+
+void Transaction::savepoint(const std::string& name)
+{
+    int result = tidesdb_txn_savepoint(txn_, name.c_str());
+    checkResult(result, "failed to create savepoint");
+}
+
+void Transaction::rollbackToSavepoint(const std::string& name)
+{
+    int result = tidesdb_txn_rollback_to_savepoint(txn_, name.c_str());
+    checkResult(result, "failed to rollback to savepoint");
+}
+
+void Transaction::releaseSavepoint(const std::string& name)
+{
+    int result = tidesdb_txn_release_savepoint(txn_, name.c_str());
+    checkResult(result, "failed to release savepoint");
+}
+
+void Transaction::reset(IsolationLevel isolation)
+{
+    int result = tidesdb_txn_reset(txn_, static_cast<tidesdb_isolation_level_t>(isolation));
+    checkResult(result, "failed to reset transaction");
+}
+
+void Transaction::setTimeout(std::int64_t seconds)
+{
+    int result = tidesdb_txn_set_timeout(txn_, seconds);
+    checkResult(result, "failed to set transaction timeout");
+}
+
+void Transaction::requestAbort() const noexcept
+{
+    tidesdb_txn_request_abort(txn_);
+}
+
+std::uint64_t Transaction::readSnapshot() const noexcept
+{
+    return tidesdb_txn_read_snapshot(txn_);
+}
+
+TxnState Transaction::state() const
+{
+    tidesdb_txn_state_t cState = TDB_TXN_STATE_ACTIVE;
+    int result = tidesdb_txn_state(txn_, &cState);
+    checkResult(result, "failed to get transaction state");
+    return static_cast<TxnState>(cState);
+}
+
+void Transaction::prepare(std::string_view xid)
+{
+    int result = tidesdb_txn_prepare(txn_, bytes(xid), xid.size());
+    checkResult(result, "failed to prepare transaction");
+}
+
+void Transaction::prepare(const std::vector<std::uint8_t>& xid)
+{
+    prepare(view(xid));
+}
+
+void Transaction::commitPrepared()
+{
+    int result = tidesdb_txn_commit_prepared(txn_);
+    checkResult(result, "failed to commit prepared transaction");
+}
+
+void Transaction::rollbackPrepared()
+{
+    int result = tidesdb_txn_rollback_prepared(txn_);
+    checkResult(result, "failed to rollback prepared transaction");
+}
+
 TidesDB::TidesDB(const Config& config) : hooks_(std::make_unique<detail::HookRegistry>())
 {
     tidesdb_config_t cConfig = tidesdb_default_config();
@@ -396,6 +730,98 @@ std::vector<std::string> TidesDB::listColumnFamilies()
     tidesdb_free(names);
 
     return cfNames;
+}
+
+Transaction TidesDB::beginTransaction()
+{
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin(db_, &txn);
+    checkResult(result, "failed to begin transaction");
+    return Transaction(txn);
+}
+
+Transaction TidesDB::beginTransaction(IsolationLevel isolation)
+{
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin_with_isolation(
+        db_, static_cast<tidesdb_isolation_level_t>(isolation), &txn);
+    checkResult(result, "failed to begin transaction with isolation");
+    return Transaction(txn);
+}
+
+Transaction TidesDB::beginTransaction(ColumnFamily& cf)
+{
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin_cf(db_, cf.handle(), &txn);
+    checkResult(result, "failed to begin transaction for column family");
+    return Transaction(txn);
+}
+
+Transaction TidesDB::beginTransactionAtSnapshot(const Snapshot& snapshot)
+{
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin_at_snapshot(db_, snapshot.handle(), &txn);
+    checkResult(result, "failed to begin transaction at snapshot");
+    return Transaction(txn);
+}
+
+Transaction TidesDB::beginTransactionAtSeq(std::uint64_t seq)
+{
+    tidesdb_txn_t* txn = nullptr;
+    int result = tidesdb_txn_begin_at_seq(db_, seq, &txn);
+    checkResult(result, "failed to begin transaction at sequence");
+    return Transaction(txn);
+}
+
+Snapshot TidesDB::createSnapshot()
+{
+    tidesdb_snapshot_t* snapshot = nullptr;
+    int result = tidesdb_snapshot_create(db_, &snapshot);
+    checkResult(result, "failed to create snapshot");
+    return Snapshot(snapshot);
+}
+
+std::uint64_t TidesDB::oldestReadableSeq() const noexcept
+{
+    return tidesdb_oldest_readable_seq(db_);
+}
+
+std::vector<PreparedTransaction> TidesDB::recoverPrepared()
+{
+    int count = 0;
+    int result = tidesdb_recover_prepared(db_, nullptr, 0, &count);
+    checkResult(result, "failed to count prepared transactions");
+
+    std::vector<PreparedTransaction> prepared;
+    if (count <= 0)
+    {
+        return prepared;
+    }
+
+    // the set is fixed when the database opens, so the count cannot change between calls
+    std::vector<tidesdb_prepared_txn_t> cPrepared(static_cast<std::size_t>(count));
+    int filled = 0;
+    result = tidesdb_recover_prepared(db_, cPrepared.data(), count, &filled);
+    checkResult(result, "failed to recover prepared transactions");
+
+    filled = std::clamp(filled, 0, count);
+    prepared.reserve(static_cast<std::size_t>(filled));
+    for (int i = 0; i < filled; ++i)
+    {
+        const tidesdb_prepared_txn_t& entry = cPrepared[static_cast<std::size_t>(i)];
+        if (entry.txn == nullptr)
+        {
+            continue;
+        }
+        // the xid is borrowed from the database, so copy it out
+        std::vector<std::uint8_t> xid;
+        if (entry.xid != nullptr)
+        {
+            xid.assign(entry.xid, entry.xid + entry.xid_size);
+        }
+        prepared.push_back(PreparedTransaction{std::move(xid), Transaction(entry.txn)});
+    }
+    return prepared;
 }
 
 void TidesDB::renameColumnFamily(const std::string& oldName, const std::string& newName)

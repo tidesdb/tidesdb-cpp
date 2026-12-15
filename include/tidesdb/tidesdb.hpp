@@ -99,6 +99,17 @@ enum class IsolationLevel
 };
 
 /**
+ * @brief Transaction lifecycle state, for two-phase commit coordination
+ */
+enum class TxnState
+{
+    Active = TDB_TXN_STATE_ACTIVE,
+    Prepared = TDB_TXN_STATE_PREPARED,
+    Committed = TDB_TXN_STATE_COMMITTED,
+    Aborted = TDB_TXN_STATE_ABORTED
+};
+
+/**
  * @brief Error codes from TidesDB operations
  */
 enum class ErrorCode
@@ -211,6 +222,7 @@ long raiseOpenFileLimit(long desired);
 
 // Forward declarations
 class TidesDB;
+class Transaction;
 
 namespace detail
 {
@@ -436,6 +448,361 @@ class ColumnFamily
 };
 
 /**
+ * @brief RAII wrapper for a snapshot, a named point in time that can be read again
+ *
+ * While it lives the snapshot holds the reclamation floor at its sequence, which keeps
+ * the versions it resolves to from being compacted away. Every transaction begun at it
+ * must be destroyed first. Release it as soon as the point in time is no longer wanted.
+ */
+class Snapshot
+{
+   public:
+    Snapshot(const Snapshot&) = delete;
+    Snapshot& operator=(const Snapshot&) = delete;
+    Snapshot(Snapshot&& other) noexcept;
+    Snapshot& operator=(Snapshot&& other) noexcept;
+    ~Snapshot();
+
+    /**
+     * @brief The sequence the snapshot reads at
+     */
+    [[nodiscard]] std::uint64_t seq() const noexcept;
+
+    /**
+     * @brief Get the underlying C handle (for internal use)
+     */
+    [[nodiscard]] tidesdb_snapshot_t* handle() const noexcept
+    {
+        return snapshot_;
+    }
+
+   private:
+    friend class TidesDB;
+    explicit Snapshot(tidesdb_snapshot_t* snapshot) : snapshot_(snapshot)
+    {
+    }
+
+    tidesdb_snapshot_t* snapshot_ = nullptr;
+};
+
+/**
+ * @brief Result of @ref Transaction::getLatest
+ */
+struct LatestValue
+{
+    std::optional<std::vector<std::uint8_t>> value;  // std::nullopt when the key is absent
+    std::uint64_t seq = 0;  // Sequence to pass to Transaction::setWriteBase
+};
+
+/**
+ * @brief RAII wrapper for a transaction
+ *
+ * A transaction is used from one thread at a time; requestAbort() is the only call that
+ * may come from another thread. Destroying an unresolved transaction rolls it back.
+ */
+class Transaction
+{
+   public:
+    Transaction(const Transaction&) = delete;
+    Transaction& operator=(const Transaction&) = delete;
+    Transaction(Transaction&& other) noexcept;
+    Transaction& operator=(Transaction&& other) noexcept;
+    ~Transaction();
+
+    /**
+     * @brief Put a key-value pair
+     * @param cf Column family
+     * @param key Key bytes
+     * @param value Value bytes; may be empty, which stores the key present with no value
+     * @param ttl Lifetime in seconds from now; zero or negative never expires
+     */
+    void put(ColumnFamily& cf, std::string_view key, std::string_view value, std::time_t ttl = 0);
+
+    /**
+     * @brief Put a key-value pair (byte vector overload)
+     */
+    void put(ColumnFamily& cf, const std::vector<std::uint8_t>& key,
+             const std::vector<std::uint8_t>& value, std::time_t ttl = 0);
+
+    /**
+     * @brief Get a value by key at the transaction snapshot, recording the read
+     * @return Value bytes
+     * @throws Exception with ErrorCode::NotFound if the key is absent
+     */
+    [[nodiscard]] std::vector<std::uint8_t> get(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Get a value by key (byte vector overload)
+     */
+    [[nodiscard]] std::vector<std::uint8_t> get(ColumnFamily& cf,
+                                                const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Get a value without recording the read for conflict detection
+     *
+     * For existence probes, such as a primary key uniqueness check, that should not
+     * make the commit conflict on the key.
+     *
+     * @throws Exception with ErrorCode::NotFound if the key is absent
+     */
+    [[nodiscard]] std::vector<std::uint8_t> getNotrack(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Get a value without recording the read (byte vector overload)
+     */
+    [[nodiscard]] std::vector<std::uint8_t> getNotrack(ColumnFamily& cf,
+                                                       const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Read the newest committed version of a key instead of the snapshot's
+     *
+     * For a caller that holds its own lock on the key. The transaction's own write is
+     * returned as in get(). Below IsolationLevel::Snapshot this is get() with a sequence
+     * of 0. An absent key is reported with an empty value rather than thrown, and the
+     * sequence is returned for it too. For a key this transaction already wrote, the
+     * sequence is the one that write is already checked from.
+     *
+     * @return The value, if any, and the sequence to pass to setWriteBase()
+     */
+    [[nodiscard]] LatestValue getLatest(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Read the newest committed version of a key (byte vector overload)
+     */
+    [[nodiscard]] LatestValue getLatest(ColumnFamily& cf, const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Check a write of @p key at commit against versions committed after @p base
+     *
+     * After writing a key from a getLatest() read, the commit validates the write
+     * against versions committed after base instead of after the snapshot. Also valid
+     * for a key every writer commits together with such a key, such as a row's index
+     * entries. The lowest base for a key is kept, it is capped at the first getLatest()
+     * of the key, and a rollback to a savepoint drops the bases noted after it. Below
+     * IsolationLevel::Snapshot this does nothing.
+     *
+     * @param base The sequence getLatest() returned
+     * @throws Exception with ErrorCode::InvalidArgs for a base above what has committed;
+     *         ErrorCode::Memory aborts the transaction
+     */
+    void setWriteBase(ColumnFamily& cf, std::string_view key, std::uint64_t base);
+
+    /**
+     * @brief setWriteBase overload taking a byte vector key
+     */
+    void setWriteBase(ColumnFamily& cf, const std::vector<std::uint8_t>& key, std::uint64_t base);
+
+    /**
+     * @brief Read a visible key's expiry, including pending writes
+     * @return Absolute expiry as a Unix timestamp, or std::nullopt if it never expires
+     * @throws Exception with ErrorCode::NotFound for a missing, deleted or expired key
+     */
+    [[nodiscard]] std::optional<std::time_t> getTtl(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Read a visible key's expiry (byte vector overload)
+     */
+    [[nodiscard]] std::optional<std::time_t> getTtl(ColumnFamily& cf,
+                                                    const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Whether a key exists at the snapshot, without recording the read
+     */
+    [[nodiscard]] bool contains(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Whether a key exists (byte vector overload)
+     */
+    [[nodiscard]] bool contains(ColumnFamily& cf, const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Delete a key
+     */
+    void del(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Delete a key (byte vector overload)
+     */
+    void del(ColumnFamily& cf, const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Single-delete a key
+     *
+     * Emits a single-delete tombstone, a promise that it supersedes at most one put,
+     * so the two can be reaped together at compaction. Use only when the caller
+     * guarantees at most one put precedes the delete; otherwise prefer del().
+     */
+    void singleDelete(ColumnFamily& cf, std::string_view key);
+
+    /**
+     * @brief Single-delete a key (byte vector overload)
+     */
+    void singleDelete(ColumnFamily& cf, const std::vector<std::uint8_t>& key);
+
+    /**
+     * @brief Delete every key in [lo, hi) with one entry
+     *
+     * Deletes keys written before it as well as after it; a write to a key in the range
+     * survives when it is newer, buffered later in the same transaction or committed at
+     * a later sequence. The covered keys stay on disk until compaction rewrites the
+     * range. At IsolationLevel::Snapshot and above the commit conflicts when a key in
+     * the range was written after the snapshot. Each bound is at most
+     * TDB_MAX_RANGE_BOUND_SIZE bytes.
+     *
+     * @param lo Inclusive lower bound, must not be empty
+     * @param hi Exclusive upper bound, or std::nullopt to run to the end of the family
+     */
+    void deleteRange(ColumnFamily& cf, std::string_view lo,
+                     const std::optional<std::string_view>& hi = std::nullopt);
+
+    /**
+     * @brief deleteRange overload taking byte vector bounds
+     */
+    void deleteRange(ColumnFamily& cf, const std::vector<std::uint8_t>& lo,
+                     const std::optional<std::vector<std::uint8_t>>& hi = std::nullopt);
+
+    /**
+     * @brief Delete every key that begins with @p prefix with one entry
+     *
+     * The one-bound form of deleteRange(), with the same semantics. The prefix must not
+     * be empty and is at most TDB_MAX_RANGE_BOUND_SIZE bytes.
+     */
+    void deletePrefix(ColumnFamily& cf, std::string_view prefix);
+
+    /**
+     * @brief Delete every key under a prefix (byte vector overload)
+     */
+    void deletePrefix(ColumnFamily& cf, const std::vector<std::uint8_t>& prefix);
+
+    /**
+     * @brief Commit the transaction
+     *
+     * Throws ErrorCode::Conflict when another transaction committed a conflicting write
+     * first. ErrorCode::Locked means a backup held commits past its wait bound; the
+     * transaction has then already aborted, as on a conflict, so retry the whole
+     * transaction.
+     */
+    void commit();
+
+    /**
+     * @brief Rollback the transaction
+     */
+    void rollback();
+
+    /**
+     * @brief Create a savepoint
+     */
+    void savepoint(const std::string& name);
+
+    /**
+     * @brief Rollback to a savepoint
+     */
+    void rollbackToSavepoint(const std::string& name);
+
+    /**
+     * @brief Release a savepoint without rolling back
+     */
+    void releaseSavepoint(const std::string& name);
+
+    /**
+     * @brief Reset a transaction for reuse, discarding its buffered state
+     *
+     * Iterators still open under it are detached.
+     *
+     * @param isolation New isolation level for the reset transaction
+     */
+    void reset(IsolationLevel isolation);
+
+    /**
+     * @brief Bound how long this transaction may stay active
+     *
+     * Overrides Config::txnTimeoutSeconds for this transaction. The deadline is measured
+     * from this call, so calling it again extends it. The next operation after the
+     * deadline aborts the transaction and throws ErrorCode::TxnExpired.
+     *
+     * @param seconds Seconds from now, or <= 0 to clear any timeout
+     */
+    void setTimeout(std::int64_t seconds);
+
+    /**
+     * @brief Ask the thread running this transaction to abort it
+     *
+     * The only call that may be made from another thread. It stores a flag; the next
+     * operation on the transaction aborts it and throws ErrorCode::TxnAborted. A
+     * prepared transaction is not affected.
+     */
+    void requestAbort() const noexcept;
+
+    /**
+     * @brief The sequence ceiling this transaction's reads filter at
+     *
+     * UINT64_MAX for ReadUncommitted, the current sequence for ReadCommitted, and the
+     * sequence frozen at begin for RepeatableRead and stronger.
+     */
+    [[nodiscard]] std::uint64_t readSnapshot() const noexcept;
+
+    /**
+     * @brief The transaction's lifecycle state
+     */
+    [[nodiscard]] TxnState state() const;
+
+    /**
+     * @brief Two-phase commit phase one
+     *
+     * Runs the same conflict checks as commit() and durably logs the batch under
+     * @p xid, leaving the writes invisible until commitPrepared() or
+     * rollbackPrepared(). ErrorCode::Locked here, like on commit(), has already aborted
+     * the transaction.
+     *
+     * @param xid Transaction id to record, must not be empty
+     */
+    void prepare(std::string_view xid);
+
+    /**
+     * @brief Two-phase commit phase one (byte vector overload)
+     */
+    void prepare(const std::vector<std::uint8_t>& xid);
+
+    /**
+     * @brief Two-phase commit phase two, committing a prepared transaction
+     *
+     * A transient failure, ErrorCode::Locked included, leaves the transaction prepared
+     * so the coordinator can retry this call.
+     */
+    void commitPrepared();
+
+    /**
+     * @brief Two-phase commit phase two, rolling back a prepared transaction
+     */
+    void rollbackPrepared();
+
+    /**
+     * @brief Get the underlying C handle (for internal use)
+     */
+    [[nodiscard]] tidesdb_txn_t* handle() const noexcept
+    {
+        return txn_;
+    }
+
+   private:
+    friend class TidesDB;
+    explicit Transaction(tidesdb_txn_t* txn) : txn_(txn)
+    {
+    }
+
+    tidesdb_txn_t* txn_ = nullptr;
+};
+
+/**
+ * @brief A transaction that was prepared before the last shutdown and never resolved
+ */
+struct PreparedTransaction
+{
+    std::vector<std::uint8_t> xid;  // The id the coordinator prepared it under
+    Transaction txn;                // In the prepared state; resolve it once
+};
+
+/**
  * @brief Main TidesDB database class
  *
  * This class provides a C++17 RAII wrapper around the TidesDB C API.
@@ -490,6 +857,63 @@ class TidesDB
      * @return Vector of column family names
      */
     [[nodiscard]] std::vector<std::string> listColumnFamilies();
+
+    /**
+     * @brief Begin a new transaction with default isolation level
+     * @return Transaction handle
+     */
+    [[nodiscard]] Transaction beginTransaction();
+
+    /**
+     * @brief Begin a new transaction with specified isolation level
+     * @param isolation Isolation level
+     * @return Transaction handle
+     */
+    [[nodiscard]] Transaction beginTransaction(IsolationLevel isolation);
+
+    /**
+     * @brief Begin a transaction at a column family's default isolation level
+     * @param cf Column family whose ColumnFamilyConfig::defaultIsolationLevel to use
+     */
+    [[nodiscard]] Transaction beginTransaction(ColumnFamily& cf);
+
+    /**
+     * @brief Begin a transaction whose reads resolve as of a snapshot
+     * @param snapshot The snapshot, which must outlive the transaction
+     */
+    [[nodiscard]] Transaction beginTransactionAtSnapshot(const Snapshot& snapshot);
+
+    /**
+     * @brief Begin a transaction reading as of an explicit sequence
+     *
+     * Refuses rather than approximates: once a collection has run past @p seq the call
+     * throws ErrorCode::TooOld. A sequence stays readable while a snapshot or an open
+     * transaction holds the floor under it.
+     *
+     * @param seq The sequence to read at
+     */
+    [[nodiscard]] Transaction beginTransactionAtSeq(std::uint64_t seq);
+
+    /**
+     * @brief Take a snapshot of the database as it stands now
+     */
+    [[nodiscard]] Snapshot createSnapshot();
+
+    /**
+     * @brief The oldest sequence beginTransactionAtSeq() still accepts
+     *
+     * It only rises while the database is open.
+     */
+    [[nodiscard]] std::uint64_t oldestReadableSeq() const noexcept;
+
+    /**
+     * @brief List transactions prepared before the last shutdown and never resolved
+     *
+     * Resolve each with Transaction::commitPrepared() or Transaction::rollbackPrepared().
+     * The set is fixed when the database opens, so calling this again before reopening
+     * lists the same transactions, including ones already resolved. Resolve each once.
+     */
+    [[nodiscard]] std::vector<PreparedTransaction> recoverPrepared();
 
     /**
      * @brief Rename a column family
