@@ -63,14 +63,19 @@ elseif(WIN32)
         target_include_directories(tidesdb_cpp PUBLIC /mingw64/include)
         target_link_directories(tidesdb_cpp PUBLIC /mingw64/lib)
     endif()
-    # Link TidesDB and its dependencies (static library needs explicit deps)
-    target_link_libraries(tidesdb_cpp PUBLIC
-        ${TIDESDB_LIBRARY}
-        $<IF:$<TARGET_EXISTS:zstd::libzstd_shared>,zstd::libzstd_shared,zstd::libzstd_static>
-        Snappy::snappy
-        lz4::lz4
-        PThreads4W::PThreads4W
-    )
+    # TidesDB builds as a static library on Windows, so its compression libraries are linked
+    # here too; any that TidesDB was built without are simply not found or not used.
+    set(TIDESDB_DEPENDENCIES)
+    foreach(dependency zstd lz4 snappy)
+        find_library(TIDESDB_${dependency}_LIBRARY NAMES ${dependency})
+        if(TIDESDB_${dependency}_LIBRARY)
+            list(APPEND TIDESDB_DEPENDENCIES ${TIDESDB_${dependency}_LIBRARY})
+        endif()
+    endforeach()
+    target_link_libraries(tidesdb_cpp PUBLIC ${TIDESDB_LIBRARY} ${TIDESDB_DEPENDENCIES})
+    if(MINGW)
+        target_link_libraries(tidesdb_cpp PUBLIC pthread)
+    endif()
 else()
     # Linux and other Unix
     target_link_libraries(tidesdb_cpp PUBLIC ${TIDESDB_LIBRARY})
