@@ -18,6 +18,7 @@
 #ifndef TIDESDB_CPP_HPP
 #define TIDESDB_CPP_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -306,6 +307,215 @@ struct Config
 };
 
 /**
+ * @brief Statistics for a column family
+ *
+ * The per-level vectors hold numLevels entries, indexed by level - 1.
+ */
+struct CfStats
+{
+    int numLevels = 0;
+    ColumnFamilyConfig config;
+    std::vector<std::size_t> levelSizes;
+    std::vector<int> levelNumSSTables;
+    std::vector<std::uint64_t> levelKeyCounts;
+    std::vector<std::uint64_t> levelTombstoneCounts;
+    std::uint64_t totalKeys = 0;      // Distinct keys across every SSTable
+    std::uint64_t totalDataSize = 0;  // Sum of this family's key logs on disk
+    double avgKeySize = 0.0;
+    double avgValueSize = 0.0;
+    double readAmp = 0.0;               // SSTables a worst-case get may probe
+    std::uint64_t btreeTotalNodes = 0;  // Total btree nodes across all SSTables
+    std::uint32_t btreeMaxHeight = 0;   // Maximum tree height across all SSTables
+    double btreeAvgHeight = 0.0;        // Average tree height across all SSTables
+    std::uint64_t totalTombstones = 0;  // Sum of tombstone counts across all SSTables
+    double tombstoneRatio = 0.0;        // totalTombstones / totalKeys (0.0 if totalKeys == 0)
+    double maxSstDensity = 0.0;         // Worst per-SSTable tombstone density observed
+    int maxSstDensityLevel = 0;  // 1-based level where maxSstDensity was observed (0 if none)
+    std::uint64_t walBytesWritten = 0;         // This family's attributed share of the shared WAL
+    std::uint64_t flushBytesWritten = 0;       // On-disk bytes this CF's flushes wrote to L1
+    std::uint64_t compactionBytesWritten = 0;  // On-disk bytes this CF's compactions wrote
+    std::uint64_t compactionBytesRead = 0;     // On-disk bytes this CF's compactions read as input
+    std::uint64_t userBytesWritten = 0;        // Logical key+value bytes committed
+    std::uint64_t compactionCount = 0;         // Compactions this CF has run
+    std::uint64_t unflushedKeyCount = 0;       // Distinct keys still only in the memtables
+    std::uint64_t filterResidentBytes = 0;     // Bloom filter routing memory outside the cache
+};
+
+/**
+ * @brief Database-level statistics
+ *
+ * The memtable, value log and MVCC clock are shared by every column family, so their
+ * figures live here rather than in @ref CfStats.
+ */
+struct DbStats
+{
+    int numColumnFamilies = 0;
+    int immutableMemtableCount = 0;  // Immutable memtables awaiting flush
+    int compactionPendingCount = 0;  // Compaction jobs queued for the worker pool
+    int totalSstableCount = 0;
+    std::uint64_t totalDataSizeBytes = 0;  // Key log bytes across every CF and level
+    int numOpenSstables = 0;
+    std::uint64_t globalSeq = 0;       // Current MVCC clock
+    std::uint64_t minSnapshotSeq = 0;  // Oldest snapshot a live transaction holds
+    int activeTxnCount = 0;            // Live transactions at read committed and above
+    std::int64_t txnMemoryBytes = 0;
+    std::uint64_t txnCommits = 0;    // Commits since open, phase two included
+    std::uint64_t txnConflicts = 0;  // Commits and prepares refused with a conflict
+    std::size_t memtableBytes = 0;   // Memory the active memtable occupies
+    bool isFlushing = false;
+    std::uint32_t nextCfIndex = 0;
+    std::uint64_t walGeneration = 0;
+    std::uint64_t flushCount = 0;
+    std::uint64_t compactionCount = 0;
+    std::uint64_t flushBytesWritten = 0;
+    std::uint64_t compactionBytesWritten = 0;
+    std::uint64_t compactionBytesRead = 0;
+    std::uint64_t walBytesWritten = 0;  // Framed WAL bytes, measured at the append
+    std::uint64_t userBytesWritten = 0;
+    std::uint64_t vlogFileSize = 0;
+    std::uint64_t vlogValueCount = 0;
+    std::uint64_t vlogUsedBytes = 0;    // Uncompressed length of every indexed value
+    std::uint64_t vlogStoredBytes = 0;  // On-disk length of the same values
+    std::uint64_t vlogLiveBytes = 0;    // Value log bytes live SSTables still reference
+    std::uint64_t vlogSegmentCount = 0;
+    std::uint64_t vlogBytesWritten = 0;
+    std::uint64_t vlogDeadBytes = 0;  // Space a reclaim could recover
+    std::uint64_t vlogReclaimCalls = 0;
+    std::uint64_t vlogReclaimPasses = 0;
+    std::uint64_t vlogSegmentsRetired = 0;
+    std::uint64_t vlogSegmentsDrainable = 0;
+    std::uint64_t writesThrottled = 0;  // Commits L0 admission made dwell
+    std::uint64_t writesBlocked = 0;    // Commits L0 admission made wait for the flush queue
+    std::uint64_t writeStallUs = 0;
+    std::uint64_t writeStallCeilingHits = 0;  // Commits admitted only when the wait expired
+};
+
+/**
+ * @brief Block cache statistics
+ */
+struct CacheStats
+{
+    bool enabled = false;
+    std::size_t totalEntries = 0;
+    std::size_t totalBytes = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t misses = 0;
+    double hitRate = 0.0;
+    std::size_t numPartitions = 0;
+};
+
+/**
+ * @brief What one encoding chain achieved on the data it wrote
+ */
+struct EncodingStats
+{
+    std::vector<std::uint8_t> ids;   // Codec ids in the order applied; empty when verbatim
+    std::uint64_t logicalBytes = 0;  // Size before encoding
+    std::uint64_t storedBytes = 0;   // Size on disk
+    std::uint64_t itemCount = 0;     // Values for the value log, SSTables for the key logs
+
+    /**
+     * @brief Realised compression ratio, logicalBytes over storedBytes
+     * @return The ratio, or 0.0 when nothing was stored
+     */
+    [[nodiscard]] double ratio() const noexcept
+    {
+        return storedBytes == 0
+                   ? 0.0
+                   : static_cast<double>(logicalBytes) / static_cast<double>(storedBytes);
+    }
+};
+
+/**
+ * @brief Places a writer's own thread can be made to wait inside a write
+ */
+enum class StallReason
+{
+    WalAppend = TDB_STALL_WAL_APPEND,
+    RotateLock = TDB_STALL_ROTATE_LOCK,
+    RotateWork = TDB_STALL_ROTATE_WORK,
+    Admission = TDB_STALL_ADMISSION,
+    ManifestCommit = TDB_STALL_MANIFEST_COMMIT
+};
+
+/**
+ * @brief How much waiting one stall reason accounted for since the database opened
+ */
+struct StallStat
+{
+    std::uint64_t count = 0;    // How many times a thread waited here
+    std::uint64_t totalUs = 0;  // Summed wait
+    std::uint64_t maxUs = 0;    // Longest single wait
+};
+
+/**
+ * @brief Every stall reason, indexed by @ref StallReason
+ */
+struct StallStats
+{
+    std::array<StallStat, TDB_STALL_COUNT> reasons{};
+
+    [[nodiscard]] const StallStat& operator[](StallReason reason) const
+    {
+        return reasons.at(static_cast<std::size_t>(reason));
+    }
+};
+
+/**
+ * @brief Kinds of file the engine writes, so device time can be attributed
+ */
+enum class IoClass
+{
+    SSTable = TDB_IO_SSTABLE,
+    Wal = TDB_IO_WAL,
+    Vlog = TDB_IO_VLOG
+};
+
+/**
+ * @brief What one class of file asked of the device
+ */
+struct IoStat
+{
+    std::uint64_t ops = 0;      // Writes issued
+    std::uint64_t bytes = 0;    // Bytes written
+    std::uint64_t totalUs = 0;  // Summed time inside those writes
+    std::uint64_t maxUs = 0;    // Slowest single write
+};
+
+/**
+ * @brief Every I/O class, indexed by @ref IoClass
+ */
+struct IoStats
+{
+    std::array<IoStat, TDB_IO_COUNT> classes{};
+
+    [[nodiscard]] const IoStat& operator[](IoClass cls) const
+    {
+        return classes.at(static_cast<std::size_t>(cls));
+    }
+};
+
+/**
+ * @brief What a query planner needs to know about a key range
+ */
+struct RangeStats
+{
+    std::uint64_t sstablesOverlapping = 0;  // Sorted runs a scan of the range would merge
+    std::uint64_t estimatedKeys = 0;        // Live keys in the range
+    bool keysExact = false;                 // estimatedKeys was counted rather than estimated
+};
+
+/**
+ * @brief A stable short name for a stall reason
+ */
+[[nodiscard]] const char* stallReasonName(StallReason reason) noexcept;
+
+/**
+ * @brief A stable short name for an I/O class
+ */
+[[nodiscard]] const char* ioClassName(IoClass cls) noexcept;
+
+/**
  * @brief One operation in a committed batch, passed to a @ref CommitHook
  *
  * The views point into engine memory and are valid only during the callback.
@@ -348,6 +558,34 @@ class ColumnFamily
     {
         return name_;
     }
+
+    /**
+     * @brief Get statistics for this column family
+     */
+    [[nodiscard]] CfStats getStats() const;
+
+    /**
+     * @brief Estimate the number of distinct keys in this column family
+     */
+    [[nodiscard]] std::uint64_t estimateCardinality() const;
+
+    /**
+     * @brief Describe the key range [keyA, keyB) for a query planner
+     *
+     * Reports how many sorted runs a scan would merge and how many live keys the range
+     * holds, counted exactly for a narrow range and estimated from metadata otherwise.
+     * The count includes data not yet flushed.
+     *
+     * @param keyA Range start, inclusive
+     * @param keyB Range end, exclusive
+     */
+    [[nodiscard]] RangeStats rangeStats(std::string_view keyA, std::string_view keyB) const;
+
+    /**
+     * @brief rangeStats overload taking byte vector bounds
+     */
+    [[nodiscard]] RangeStats rangeStats(const std::vector<std::uint8_t>& keyA,
+                                        const std::vector<std::uint8_t>& keyB) const;
 
     /**
      * @brief Synchronously run one forced compaction pass
@@ -1089,6 +1327,36 @@ class TidesDB
      * manifest to disk regardless of the configured sync mode.
      */
     void checkpoint();
+
+    /**
+     * @brief Get database-level statistics
+     */
+    [[nodiscard]] DbStats getDbStats();
+
+    /**
+     * @brief Get block cache statistics
+     */
+    [[nodiscard]] CacheStats getCacheStats();
+
+    /**
+     * @brief Where writers have been made to wait since the database opened
+     */
+    [[nodiscard]] StallStats getStallStats();
+
+    /**
+     * @brief What each class of file asked of the device since the database opened
+     */
+    [[nodiscard]] IoStats getIoStats();
+
+    /**
+     * @brief What each encoding chain achieved on the key logs, one entry per chain
+     */
+    [[nodiscard]] std::vector<EncodingStats> getKlogEncodingStats();
+
+    /**
+     * @brief What each encoding chain achieved on the separated values
+     */
+    [[nodiscard]] std::vector<EncodingStats> getVlogEncodingStats();
 
     /**
      * @brief Get default database configuration

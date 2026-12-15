@@ -200,6 +200,16 @@ ColumnFamilyConfig ColumnFamilyConfig::defaultConfig()
     return fromCConfig(tidesdb_default_column_family_config());
 }
 
+const char* stallReasonName(StallReason reason) noexcept
+{
+    return tidesdb_stall_reason_name(static_cast<tidesdb_stall_reason_t>(reason));
+}
+
+const char* ioClassName(IoClass cls) noexcept
+{
+    return tidesdb_io_class_name(static_cast<tidesdb_io_class_t>(cls));
+}
+
 ColumnFamily::ColumnFamily(ColumnFamily&& other) noexcept
     : db_(other.db_), cf_(other.cf_), hooks_(other.hooks_), name_(std::move(other.name_))
 {
@@ -221,6 +231,76 @@ ColumnFamily& ColumnFamily::operator=(ColumnFamily&& other) noexcept
         other.hooks_ = nullptr;
     }
     return *this;
+}
+
+CfStats ColumnFamily::getStats() const
+{
+    // heap allocated, the struct carries a full config and every per-level array
+    auto cStats = std::make_unique<tidesdb_cf_stats_t>();
+    int result = tidesdb_get_cf_stats(cf_, cStats.get());
+    checkResult(result, "failed to get stats");
+
+    CfStats stats;
+    stats.numLevels = cStats->num_levels;
+    stats.config = fromCConfig(cStats->config);
+
+    const int levels = std::clamp(cStats->num_levels, 0, TDB_MAX_LEVELS);
+    stats.levelSizes.assign(cStats->level_sizes, cStats->level_sizes + levels);
+    stats.levelNumSSTables.assign(cStats->level_num_sstables, cStats->level_num_sstables + levels);
+    stats.levelKeyCounts.assign(cStats->level_key_counts, cStats->level_key_counts + levels);
+    stats.levelTombstoneCounts.assign(cStats->level_tombstone_counts,
+                                      cStats->level_tombstone_counts + levels);
+
+    stats.totalKeys = cStats->total_keys;
+    stats.totalDataSize = cStats->total_data_size;
+    stats.avgKeySize = cStats->avg_key_size;
+    stats.avgValueSize = cStats->avg_value_size;
+    stats.readAmp = cStats->read_amp;
+    stats.btreeTotalNodes = cStats->btree_total_nodes;
+    stats.btreeMaxHeight = cStats->btree_max_height;
+    stats.btreeAvgHeight = cStats->btree_avg_height;
+    stats.totalTombstones = cStats->total_tombstones;
+    stats.tombstoneRatio = cStats->tombstone_ratio;
+    stats.maxSstDensity = cStats->max_sst_density;
+    stats.maxSstDensityLevel = cStats->max_sst_density_level;
+    stats.walBytesWritten = cStats->wal_bytes_written;
+    stats.flushBytesWritten = cStats->flush_bytes_written;
+    stats.compactionBytesWritten = cStats->compaction_bytes_written;
+    stats.compactionBytesRead = cStats->compaction_bytes_read;
+    stats.userBytesWritten = cStats->user_bytes_written;
+    stats.compactionCount = cStats->compaction_count;
+    stats.unflushedKeyCount = cStats->unflushed_key_count;
+    stats.filterResidentBytes = cStats->filter_resident_bytes;
+    return stats;
+}
+
+std::uint64_t ColumnFamily::estimateCardinality() const
+{
+    std::uint64_t estimate = 0;
+    int result = tidesdb_cf_estimate_cardinality(cf_, &estimate);
+    checkResult(result, "failed to estimate cardinality");
+    return estimate;
+}
+
+RangeStats ColumnFamily::rangeStats(std::string_view keyA, std::string_view keyB) const
+{
+    tidesdb_range_stats_t cStats{};
+    int result =
+        tidesdb_range_stats(db_, cf_, bytes(keyA), keyA.size(), bytes(keyB), keyB.size(), &cStats);
+    checkResult(result, "failed to get range stats");
+
+    RangeStats stats;
+    stats.sstablesOverlapping = cStats.sstables_overlapping;
+    stats.estimatedKeys = cStats.estimated_keys;
+    stats.keysExact = cStats.keys_exact != 0;
+    return stats;
+}
+
+RangeStats ColumnFamily::rangeStats(const std::vector<std::uint8_t>& keyA,
+                                    const std::vector<std::uint8_t>& keyB) const
+{
+    return rangeStats(std::string_view(reinterpret_cast<const char*>(keyA.data()), keyA.size()),
+                      std::string_view(reinterpret_cast<const char*>(keyB.data()), keyB.size()));
 }
 
 void ColumnFamily::compact()
@@ -1019,6 +1099,149 @@ void TidesDB::checkpoint()
 {
     int result = tidesdb_checkpoint(db_);
     checkResult(result, "failed to create checkpoint");
+}
+
+DbStats TidesDB::getDbStats()
+{
+    tidesdb_db_stats_t cStats{};
+    int result = tidesdb_get_db_stats(db_, &cStats);
+    checkResult(result, "failed to get database stats");
+
+    DbStats stats;
+    stats.numColumnFamilies = cStats.num_column_families;
+    stats.immutableMemtableCount = cStats.immutable_memtable_count;
+    stats.compactionPendingCount = cStats.compaction_pending_count;
+    stats.totalSstableCount = cStats.total_sstable_count;
+    stats.totalDataSizeBytes = cStats.total_data_size_bytes;
+    stats.numOpenSstables = cStats.num_open_sstables;
+    stats.globalSeq = cStats.global_seq;
+    stats.minSnapshotSeq = cStats.min_snapshot_seq;
+    stats.activeTxnCount = cStats.active_txn_count;
+    stats.txnMemoryBytes = cStats.txn_memory_bytes;
+    stats.txnCommits = cStats.txn_commits;
+    stats.txnConflicts = cStats.txn_conflicts;
+    stats.memtableBytes = cStats.memtable_bytes;
+    stats.isFlushing = cStats.is_flushing != 0;
+    stats.nextCfIndex = cStats.next_cf_index;
+    stats.walGeneration = cStats.wal_generation;
+    stats.flushCount = cStats.flush_count;
+    stats.compactionCount = cStats.compaction_count;
+    stats.flushBytesWritten = cStats.flush_bytes_written;
+    stats.compactionBytesWritten = cStats.compaction_bytes_written;
+    stats.compactionBytesRead = cStats.compaction_bytes_read;
+    stats.walBytesWritten = cStats.wal_bytes_written;
+    stats.userBytesWritten = cStats.user_bytes_written;
+    stats.vlogFileSize = cStats.vlog_file_size;
+    stats.vlogValueCount = cStats.vlog_value_count;
+    stats.vlogUsedBytes = cStats.vlog_used_bytes;
+    stats.vlogStoredBytes = cStats.vlog_stored_bytes;
+    stats.vlogLiveBytes = cStats.vlog_live_bytes;
+    stats.vlogSegmentCount = cStats.vlog_segment_count;
+    stats.vlogBytesWritten = cStats.vlog_bytes_written;
+    stats.vlogDeadBytes = cStats.vlog_dead_bytes;
+    stats.vlogReclaimCalls = cStats.vlog_reclaim_calls;
+    stats.vlogReclaimPasses = cStats.vlog_reclaim_passes;
+    stats.vlogSegmentsRetired = cStats.vlog_segments_retired;
+    stats.vlogSegmentsDrainable = cStats.vlog_segments_drainable;
+    stats.writesThrottled = cStats.writes_throttled;
+    stats.writesBlocked = cStats.writes_blocked;
+    stats.writeStallUs = cStats.write_stall_us;
+    stats.writeStallCeilingHits = cStats.write_stall_ceiling_hits;
+    return stats;
+}
+
+CacheStats TidesDB::getCacheStats()
+{
+    tidesdb_cache_stats_t cStats{};
+    int result = tidesdb_get_cache_stats(db_, &cStats);
+    checkResult(result, "failed to get cache stats");
+
+    CacheStats stats;
+    stats.enabled = cStats.enabled != 0;
+    stats.totalEntries = cStats.total_entries;
+    stats.totalBytes = cStats.total_bytes;
+    stats.hits = cStats.hits;
+    stats.misses = cStats.misses;
+    stats.hitRate = cStats.hit_rate;
+    stats.numPartitions = cStats.num_partitions;
+    return stats;
+}
+
+StallStats TidesDB::getStallStats()
+{
+    tidesdb_stall_stats_t cStats{};
+    int result = tidesdb_get_stall_stats(db_, &cStats);
+    checkResult(result, "failed to get stall stats");
+
+    StallStats stats;
+    for (std::size_t i = 0; i < stats.reasons.size(); ++i)
+    {
+        stats.reasons[i].count = cStats.reasons[i].count;
+        stats.reasons[i].totalUs = cStats.reasons[i].total_us;
+        stats.reasons[i].maxUs = cStats.reasons[i].max_us;
+    }
+    return stats;
+}
+
+IoStats TidesDB::getIoStats()
+{
+    tidesdb_io_stats_t cStats{};
+    int result = tidesdb_get_io_stats(db_, &cStats);
+    checkResult(result, "failed to get io stats");
+
+    IoStats stats;
+    for (std::size_t i = 0; i < stats.classes.size(); ++i)
+    {
+        stats.classes[i].ops = cStats.classes[i].ops;
+        stats.classes[i].bytes = cStats.classes[i].bytes;
+        stats.classes[i].totalUs = cStats.classes[i].total_us;
+        stats.classes[i].maxUs = cStats.classes[i].max_us;
+    }
+    return stats;
+}
+
+namespace
+{
+
+using EncodingStatsFn = int (*)(tidesdb_t*, tidesdb_encoding_stats_t*, size_t, size_t*);
+
+std::vector<EncodingStats> collectEncodingStats(tidesdb_t* db, EncodingStatsFn fn,
+                                                const std::string& context)
+{
+    std::array<tidesdb_encoding_stats_t, TDB_MAX_ENCODING_CHAINS> cStats{};
+    size_t count = 0;
+    int result = fn(db, cStats.data(), cStats.size(), &count);
+    checkResult(result, context);
+
+    std::vector<EncodingStats> stats;
+    count = std::min(count, cStats.size());
+    stats.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const tidesdb_encoding_stats_t& c = cStats[i];
+        EncodingStats entry;
+        const int ids = std::clamp(c.id_count, 0, TDB_ENCODING_PIPELINE_MAX);
+        entry.ids.assign(c.ids, c.ids + ids);
+        entry.logicalBytes = c.logical_bytes;
+        entry.storedBytes = c.stored_bytes;
+        entry.itemCount = c.item_count;
+        stats.push_back(std::move(entry));
+    }
+    return stats;
+}
+
+}  // anonymous namespace
+
+std::vector<EncodingStats> TidesDB::getKlogEncodingStats()
+{
+    return collectEncodingStats(db_, tidesdb_get_klog_encoding_stats,
+                                "failed to get klog encoding stats");
+}
+
+std::vector<EncodingStats> TidesDB::getVlogEncodingStats()
+{
+    return collectEncodingStats(db_, tidesdb_get_vlog_encoding_stats,
+                                "failed to get vlog encoding stats");
 }
 
 Config TidesDB::defaultConfig()
